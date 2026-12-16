@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "linewatch"
+version = "0.1.0"
+description = "Watch CPU, memory and GPU usage while specific lines of a Python file run, live in a separate terminal window."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "linewatch contributors" }]
+keywords = ["profiling", "monitoring", "cpu", "memory", "gpu", "nvidia", "line", "cli"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Debuggers",
+    "Topic :: System :: Monitoring",
+]
+dependencies = ["psutil>=5.9", "rich>=13"]
+
+[project.optional-dependencies]
+gpu = ["nvidia-ml-py>=12"]
+dev = ["pytest>=7"]
+
+[project.scripts]
+linewatch = "linewatch.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
