@@ -321,6 +321,17 @@ def cmd_lineage_show(ns: argparse.Namespace) -> int:
     if ns.trace:
         if ns.follow:
             return _follow_trace(ns.trace, ns)
+        from .lineage import payload_view
+
+        carried_path = os.path.join(runs_dir(), f"{ns.trace}.carried.json")
+        if os.path.exists(carried_path) and not ns.follow:
+            import json
+
+            from .carry import Payload
+
+            with open(carried_path, encoding="utf-8") as fh:
+                _print_run(payload_view(Payload.from_dict(json.load(fh))), ns)
+            return 0
         trace = Trace(ns.trace)
         if not trace.calls:
             print(f"No calls recorded for trace {ns.trace}.", file=sys.stderr)
@@ -419,10 +430,11 @@ def _read_data(value: Optional[str]) -> Optional[bytes]:
 
 
 def cmd_lineage_request(ns: argparse.Namespace) -> int:
+    import json
     import time
 
-    from . import lineage, webtrace
-    from .lineage import Recorder, Trace
+    from . import carry, lineage, webtrace
+    from .lineage import Recorder, Trace, payload_view
 
     data = _read_data(ns.data)
     if ns.json_body is not None:
@@ -433,27 +445,38 @@ def cmd_lineage_request(ns: argparse.Namespace) -> int:
         if ns.json_body is not None or stripped in (b"{", b"["):
             headers["Content-Type"] = "application/json"
     method = (ns.method or ("POST" if data is not None else "GET")).upper()
+    body_obj: Any = None
+    if data is not None:
+        try:
+            body_obj = json.loads(data.decode("utf-8"))
+        except ValueError:
+            body_obj = data.decode("utf-8", "replace")
 
     trace_id = webtrace.new_trace_id()
+    payload = carry.Payload(trace_id, budget=ns.budget)
     rec = Recorder([], max_len=ns.max_len, web=False)
     rec.start()
     t_token = lineage._trace.set(trace_id)
-    body_text: Any = data.decode("utf-8", "replace") if data is not None else None
-    if body_text is not None:
-        try:
-            import json
-
-            body_text = json.loads(body_text)
-        except ValueError:
-            pass
-    args = {"url": ns.url}
-    if body_text is not None:
-        args["body"] = body_text
+    pl_token = lineage._payload.set(payload)
+    args = {"body": body_obj} if body_obj is not None else {"url": ns.url}
     started = rec.start_call("mock request", f"{method} {ns.url}", args)
     assert started is not None
     call_id, token, info = started
+    root_entry = info["pentry"]
+
+    carry_modes = {"header": ("header",), "body": ("body",), "both": ("header", "body")}[ns.carry]
     headers[webtrace.TRACE_HEADER] = trace_id
     headers[webtrace.PARENT_HEADER] = f"{rec.run_id}:{call_id}"
+    if "header" in carry_modes:
+        headers[carry.HEADER] = payload.encode(caller=root_entry)
+    if "body" in carry_modes or ns.instruct:
+        if not isinstance(body_obj, dict):
+            raise SystemExit("error: --carry body and --instruct need a JSON object body (-d '{...}')")
+        body_obj[carry.BODY_FIELD] = payload.to_dict(caller=root_entry)
+        if ns.instruct:
+            current = body_obj.get(ns.instruct)
+            body_obj[ns.instruct] = (f"{current}\n\n" if current else "") + carry.INSTRUCTION
+        data = json.dumps(body_obj).encode("utf-8")
     if ns.window:
         from .terminal import open_in_new_terminal
 
@@ -461,20 +484,48 @@ def cmd_lineage_request(ns: argparse.Namespace) -> int:
     print(f"→ {method} {ns.url}   trace {trace_id}", file=sys.stderr)
     status: Optional[int] = None
     try:
-        status, _resp_headers, resp_body = webtrace.send_request(ns.url, method, data, headers, timeout=ns.timeout)
+        status, resp_headers, resp_body = webtrace.send_request(ns.url, method, data, headers, timeout=ns.timeout)
     except Exception as exc:
         rec.end_call(call_id, token, info, error=exc)
+        lineage._payload.reset(pl_token)
         lineage._trace.reset(t_token)
         rec.stop()
         print(f"error: request failed: {exc}", file=sys.stderr)
         return 2
     text = resp_body.decode("utf-8", "replace")
+
+    # 1. The lineage record carried back in the response (works across machines and languages).
+    returned = None
+    for k, v in resp_headers.items():
+        if k.lower() == carry.HEADER.lower():
+            returned = carry.Payload.decode(v)
+    if returned is None:
+        try:
+            returned = carry.find_in_body(json.loads(text))
+        except ValueError:
+            returned = carry.find_in_body(text)
+    if returned is not None:
+        payload.merge(returned)
     rec.end_call(call_id, token, info, result=f"HTTP {status}: {text}", raw_result=True)
+    lineage._payload.reset(pl_token)
     lineage._trace.reset(t_token)
     rec.stop()
     print(f"← HTTP {status}  {text[:ns.max_len] + ('…' if len(text) > ns.max_len else '')}", file=sys.stderr)
+    print(file=sys.stderr)
 
-    # Agents may still be working after the response (background tasks): wait until quiet.
+    if returned is not None and len(payload.entries) > 1:
+        from .lineage import runs_dir
+
+        with open(os.path.join(runs_dir(), f"{trace_id}.carried.json"), "w", encoding="utf-8") as fh:
+            json.dump(payload.to_dict(), fh)
+        if ns.json:
+            print(json.dumps(payload.to_dict(), indent=2))
+        else:
+            _print_run(payload_view(payload), ns)
+        print(f"\ntrace id: {trace_id}   (linewatch lineage show --trace {trace_id})", file=sys.stderr)
+        return 0 if status is not None and status < 400 else 1
+
+    # 2. No record came back: fall back to run files written by services on this machine.
     trace = Trace(trace_id, since=time.time() - 5)
     quiet_since = time.time()
     deadline = time.time() + ns.timeout
@@ -484,12 +535,12 @@ def cmd_lineage_request(ns: argparse.Namespace) -> int:
         if time.time() - quiet_since >= ns.wait and (trace.finished or time.time() - quiet_since >= ns.wait * 3):
             break
         time.sleep(0.1)
-    print(file=sys.stderr)
     if len(trace.calls) <= 1:
         print(
-            "The system recorded nothing for this request. Is it running with recording on "
-            "(`linewatch lineage serve ...` or `linewatch lineage watch`), with linewatch installed in its "
-            "Python environment, and on this machine (or sharing LINEWATCH_HOME)?",
+            "No lineage came back in the response, and no service on this machine recorded this request.\n"
+            "Python services: start them with `linewatch lineage serve -- ...` (linewatch installed in their "
+            "environment). Other agents: they must return the \"_lineage\" record (see `--instruct`, and "
+            "docs/lineage-payload.md).",
             file=sys.stderr,
         )
     _print_run(trace, ns)
@@ -519,7 +570,7 @@ def cmd_lineage_serve(ns: argparse.Namespace) -> int:
         raise SystemExit("error: could not install the start-up hook (site-packages is not writable)")
     patterns = (ns.agents or []) + ([] if ns.no_defaults else DEFAULT_PATTERNS)
     config = {"patterns": patterns, "max_len": ns.max_len, "only_traced": not ns.all_calls,
-              "trace_all": ns.all_requests}
+              "trace_all": ns.all_requests, "files": not ns.no_files}
     env = dict(os.environ)
     env[ENV_CONFIG] = json.dumps(config)
     print(f"linewatch: recording agent calls for traced requests ({', '.join(patterns) or 'decorated functions only'})",
@@ -644,6 +695,13 @@ def build_parser() -> argparse.ArgumentParser:
                     help="seconds without new calls before the tree is shown (default 1)")
     lq.add_argument("--timeout", type=float, default=120.0, help="give up after this many seconds")
     lq.add_argument("--max-len", type=int, default=200)
+    lq.add_argument("--carry", choices=["header", "body", "both"], default="header",
+                    help="send the lineage record in the X-Linewatch-Lineage header (default), "
+                         "in the JSON body as \"_lineage\", or both")
+    lq.add_argument("--instruct", metavar="FIELD",
+                    help="append the lineage instructions for LLM agents to this string field of the JSON body "
+                         "(implies the record is also put in the body)")
+    lq.add_argument("--budget", type=int, default=4096, help="maximum size of the lineage record in bytes")
     lq.add_argument("--window", action="store_true", help="also show the tree live in a new terminal window")
     lq.add_argument("--full", action="store_true")
     lq.add_argument("--timeline", action="store_true")
@@ -656,6 +714,8 @@ def build_parser() -> argparse.ArgumentParser:
                      help="trace every incoming request, not only those sent by `lineage request`")
     lsv.add_argument("--all-calls", action="store_true",
                      help="also record agent calls that happen outside a traced request")
+    lsv.add_argument("--no-files", action="store_true",
+                     help="write no run files; lineage only travels back inside the responses")
     lsv.add_argument("command", nargs=argparse.REMAINDER)
     lsv.set_defaults(func=cmd_lineage_serve)
     lt = lsub.add_parser("traces", help="list traced requests")

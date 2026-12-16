@@ -29,10 +29,18 @@ from . import lineage
 
 TRACE_HEADER = "X-Linewatch-Trace"
 PARENT_HEADER = "X-Linewatch-Parent"
+from .carry import HEADER as LINEAGE_HEADER, Payload  # noqa: E402
 
 
 def new_trace_id() -> str:
     return uuid.uuid4().hex[:12]
+
+
+def merge_response_header(value: Optional[str]) -> None:
+    """Merge the lineage record a called service sent back into ours."""
+    payload = lineage._payload.get()
+    if payload is not None and value:
+        payload.merge(Payload.decode(value))
 
 
 def outgoing_headers() -> Dict[str, str]:
@@ -42,6 +50,9 @@ def outgoing_headers() -> Dict[str, str]:
     if trace is None or rec is None:
         return {}
     headers = {TRACE_HEADER: trace}
+    payload = lineage._payload.get()
+    if payload is not None:
+        headers[LINEAGE_HEADER] = payload.encode(caller=lineage._payload_parent.get())
     current = lineage._current.get()
     if current is not None:
         headers[PARENT_HEADER] = f"{rec.run_id}:{current}"
@@ -54,10 +65,17 @@ def outgoing_headers() -> Dict[str, str]:
 # incoming requests
 
 
-def _begin_request(trace: Optional[str], parent: Optional[str], method: str, path: str, query: str) -> Optional[Tuple]:
+def _begin_request(trace: Optional[str], parent: Optional[str], method: str, path: str, query: str,
+                   carried: Optional[str] = None) -> Optional[Tuple]:
     rec = lineage.active()
     if rec is None:
         return None
+    payload = Payload.decode(carried) if carried else None
+    pl_tokens: List[Any] = []
+    if payload is not None:
+        trace = trace or payload.trace
+        pl_tokens = [(lineage._payload, lineage._payload.set(payload)),
+                     (lineage._payload_parent, lineage._payload_parent.set(payload.caller))]
     if trace is None:
         if not rec.trace_all:
             return None
@@ -68,18 +86,30 @@ def _begin_request(trace: Optional[str], parent: Optional[str], method: str, pat
     if query:
         args["query"] = query
     started = rec.start_call("request", f"{method} {path}", args)
-    return rec, started, t_token, p_token
+    return rec, started, t_token, p_token, pl_tokens
+
+
+def _response_lineage(state: Optional[Tuple], status: Any) -> Optional[str]:
+    """Encoded lineage record to send back with our response (None if not carrying one)."""
+    if state is None or state[1] is None:
+        return None
+    info = state[1][2]
+    payload = info.get("payload")
+    if payload is None:
+        return None
+    payload.end(info["pentry"], result=f"HTTP {status}")
+    return payload.encode()
 
 
 def _end_request(state: Optional[Tuple], status: Any = None, error: Optional[BaseException] = None) -> None:
     if state is None:
         return
-    rec, started, t_token, p_token = state
+    rec, started, t_token, p_token, pl_tokens = state
     if started is not None:
         call_id, token, info = started
         result = f"HTTP {status}" if status is not None else "no response"
         rec.end_call(call_id, token, info, result=result if error is None else None, error=error, raw_result=True)
-    for var, tok in ((lineage._trace, t_token), (lineage._remote_parent, p_token)):
+    for var, tok in [(lineage._trace, t_token), (lineage._remote_parent, p_token), *reversed(pl_tokens)]:
         try:
             var.reset(tok)
         except (ValueError, RuntimeError):
@@ -104,6 +134,7 @@ def asgi_middleware(app: Callable) -> Callable:
         state = _begin_request(
             headers.get(TRACE_HEADER.lower()), headers.get(PARENT_HEADER.lower()),
             scope.get("method", "?"), scope.get("path", "?"), (scope.get("query_string") or b"").decode("latin-1"),
+            headers.get(LINEAGE_HEADER.lower()),
         )
         if state is None:
             return await app(scope, receive, send)
@@ -112,6 +143,11 @@ def asgi_middleware(app: Callable) -> Callable:
         async def send_wrapper(message):
             if message.get("type") == "http.response.start":
                 status[0] = message.get("status")
+                encoded = _response_lineage(state, status[0])
+                if encoded:
+                    message = dict(message)
+                    message["headers"] = [*message.get("headers", []),
+                                          (LINEAGE_HEADER.lower().encode(), encoded.encode("latin-1"))]
             await send(message)
 
         try:
@@ -133,6 +169,7 @@ def wsgi_middleware(app: Callable) -> Callable:
         state = _begin_request(
             environ.get("HTTP_X_LINEWATCH_TRACE"), environ.get("HTTP_X_LINEWATCH_PARENT"),
             environ.get("REQUEST_METHOD", "?"), environ.get("PATH_INFO", "?"), environ.get("QUERY_STRING", ""),
+            environ.get("HTTP_X_LINEWATCH_LINEAGE"),
         )
         if state is None:
             return app(environ, start_response)
@@ -140,6 +177,9 @@ def wsgi_middleware(app: Callable) -> Callable:
 
         def start_wrapper(s, headers, exc_info=None):
             status[0] = s.split(" ", 1)[0] if isinstance(s, str) else s
+            encoded = _response_lineage(state, status[0])
+            if encoded:
+                headers = [*headers, (LINEAGE_HEADER, encoded)]
             return start_response(s, headers, exc_info) if exc_info else start_response(s, headers)
 
         try:
@@ -213,7 +253,10 @@ def _patch_requests(mod: Any) -> None:
             for k, v in extra.items():
                 headers.setdefault(k, v)
             kwargs["headers"] = headers
-        return original(self, method, url, *args, **kwargs)
+        response = original(self, method, url, *args, **kwargs)
+        if extra:
+            merge_response_header(response.headers.get(LINEAGE_HEADER))
+        return response
 
     request.__linewatch__ = True  # type: ignore[attr-defined]
     mod.Session.request = request
@@ -230,12 +273,16 @@ def _patch_httpx(mod: Any) -> None:
             async def send(self, request, *args, __orig=original, **kwargs):
                 for k, v in outgoing_headers().items():
                     request.headers.setdefault(k, v)
-                return await __orig(self, request, *args, **kwargs)
+                response = await __orig(self, request, *args, **kwargs)
+                merge_response_header(response.headers.get(LINEAGE_HEADER))
+                return response
         else:
             def send(self, request, *args, __orig=original, **kwargs):
                 for k, v in outgoing_headers().items():
                     request.headers.setdefault(k, v)
-                return __orig(self, request, *args, **kwargs)
+                response = __orig(self, request, *args, **kwargs)
+                merge_response_header(response.headers.get(LINEAGE_HEADER))
+                return response
 
         send.__linewatch__ = True  # type: ignore[attr-defined]
         cls.send = send
@@ -254,7 +301,10 @@ def _patch_aiohttp(mod: Any) -> None:
             for k, v in extra.items():
                 headers.setdefault(k, v)
             kwargs["headers"] = headers
-        return await original(self, method, url, *args, **kwargs)
+        response = await original(self, method, url, *args, **kwargs)
+        if extra:
+            merge_response_header(response.headers.get(LINEAGE_HEADER))
+        return response
 
     _request.__linewatch__ = True  # type: ignore[attr-defined]
     cls._request = _request

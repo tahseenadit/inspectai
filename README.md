@@ -123,7 +123,16 @@ agent calls  trace 428ae103457f
                 └── writer WriterAgent.run(notes=[...], audience='investors')  → '...'  201 ms
 ```
 
-How it works: `lineage request` adds `X-Linewatch-Trace` and `X-Linewatch-Parent` headers. Inside the system, linewatch hooks **FastAPI/Starlette, Flask and Django** (WSGI and ASGI) when they are imported, without code changes, and records the agent calls made while handling a traced request. Outgoing calls made with **requests, httpx or aiohttp** pass the headers on, so agent services that call each other end up in one tree, as long as each of them runs under `lineage serve`. Forked workers (gunicorn, multiprocessing) are recorded too. Other frameworks can wrap their app with `linewatch.webtrace.asgi_middleware(app)` or `wsgi_middleware(app)`.
+**The lineage comes back inside the response.** `lineage request` sends a small lineage record with the request (the `X-Linewatch-Lineage` header, or a `"_lineage"` field in the JSON body with `--carry body`). Every agent adds an entry for itself (name, input and output previews, timing, status, service), passes the record to the agents it calls, merges what they send back, and returns it with its response. The tree is built from the response alone, so it works across machines, containers and languages without shared files. The record is capped at 4 KB (`--budget`): previews are dropped first, then the oldest finished entries, and the tree says how many were dropped. The format is short enough to put in a prompt: see [docs/lineage-payload.md](docs/lineage-payload.md).
+
+* **Python services** started with `lineage serve` do this automatically (`--no-files` to keep nothing on disk).
+* **Services in other languages or hosted agents** follow five simple rules; `examples/foreign_agent.py` does it in about 20 lines of standard-library Python, without linewatch.
+* **LLM agents**: `--instruct FIELD` appends instructions to that field of the JSON body, telling the model to add itself to `_lineage`, pass it and the same instructions to every agent it calls, and return it. linewatch also finds the record inside a text answer. This depends on the model following instructions.
+* **Queues and custom RPC**: `linewatch.carry.attach(message)`, `carry.continue_from(message)` and `carry.merge_from(reply)`.
+
+If no record comes back, `lineage request` falls back to the run files written by services on the same machine.
+
+How it works inside Python services: `lineage request` adds `X-Linewatch-Trace` and `X-Linewatch-Parent` headers. Inside the system, linewatch hooks **FastAPI/Starlette, Flask and Django** (WSGI and ASGI) when they are imported, without code changes, and records the agent calls made while handling a traced request. Outgoing calls made with **requests, httpx or aiohttp** pass the headers on, so agent services that call each other end up in one tree, as long as each of them runs under `lineage serve`. Forked workers (gunicorn, multiprocessing) are recorded too. Other frameworks can wrap their app with `linewatch.webtrace.asgi_middleware(app)` or `wsgi_middleware(app)`.
 
 By default only requests sent by `lineage request` are recorded, so normal traffic is not. `--all-requests` traces every request, and `--all-calls` also records agent calls made outside requests (background jobs).
 
@@ -137,8 +146,9 @@ linewatch lineage request http://127.0.0.1:8000/tasks -d '{"goal": "x", "topics"
 Lineage limits:
 
 * Memory and CPU per call are process-wide before/after differences, so calls that run at the same time share them.
-* The system has to be Python, with linewatch installed in its environment. Run files are written on the machine where each service runs; `lineage request` reads them from `~/.linewatch` (or `LINEWATCH_HOME`), so for Docker or remote services mount or share that directory. Reading traces from a remote system over the network is not supported yet.
-* Work handed to a queue (Celery, RQ, Kafka) or to a subprocess does not carry the trace yet, so it shows up separately; only HTTP calls made with requests, httpx and aiohttp, threads, thread pools and asyncio tasks keep the trace.
+* Automatic propagation needs Python with linewatch installed. Other agents must follow the payload rules themselves (by code, or by prompt for LLM agents).
+* Queues (Celery, RQ, Kafka) are not hooked automatically yet; use `carry.attach` / `carry.continue_from`. Work that finishes after the response was sent (background jobs) can't be in the returned record; it is still in the run files when they are on.
+* The 4 KB cap means very large workflows lose detail: previews first, then the oldest finished leaf entries.
 * On Python 3.10 and 3.11, pattern tracking uses `sys.setprofile`: async functions need the `@linewatch.agent` decorator, exceptions are recorded without their type, and every Python call pays a small cost while recording.
 
 ## Uninstalling

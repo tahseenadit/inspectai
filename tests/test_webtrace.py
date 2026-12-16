@@ -170,19 +170,72 @@ def test_fastapi_service_end_to_end(lw_home):
         body = json.dumps({"goal": "g", "topics": ["a", "b"], "audience": "x"})
         result = request(lw_home, f"http://127.0.0.1:{port}/tasks", "-d", body, "--json-out")
         assert result.returncode == 0, result.stderr
-        tree = json.loads(result.stdout)["calls"]
+        carried = json.loads(result.stdout)
     finally:
         proc.terminate()
         proc.wait(10)
         os.environ.pop("AGENT_SERVICE_URL", None)
+    assert payload_names(carried) == EXPECTED_SERVICE_TREE
+    root = [e for e in carried["n"] if e[1] is None][0]
+    assert root[6].startswith("body={")
 
-    def names(calls):
-        return [(c["agent"], names(c["calls"])) for c in calls]
 
-    assert names(tree) == [("mock request", [("request", [("orchestrator", [
-        ("researcher", []), ("researcher", []), ("request", [("writer", [])]),
-    ])])])]
-    assert '"goal": "g"' in json.dumps(tree[0]["args"]) or "'goal': 'g'" in tree[0]["args"]["body"]
+EXPECTED_SERVICE_TREE = [("mock request", [("request", [("orchestrator", [
+    ("researcher", []), ("researcher", []), ("request", [("writer", [])]),
+])])])]
+
+
+def payload_names(data):
+    entries = sorted(data["n"], key=lambda e: e[3])
+
+    def kids(parent):
+        return [(e[2], kids(e[0])) for e in entries if e[1] == parent]
+
+    return kids(None)
+
+
+def test_lineage_travels_between_machines_without_shared_files(tmp_path):
+    """Two service instances with separate data folders, writing no files: the tree comes back in the response."""
+    pytest.importorskip("fastapi")
+    pytest.importorskip("uvicorn")
+    pytest.importorskip("requests")
+    port_a, port_b = free_port(), free_port()
+    procs = []
+    try:
+        for port, home in ((port_b, tmp_path / "machine_b"), (port_a, tmp_path / "machine_a")):
+            os.environ["AGENT_SERVICE_URL"] = f"http://127.0.0.1:{port_b}"
+            procs.append(serve(["--no-files", "--", sys.executable, "-m", "uvicorn", "agent_service:app",
+                                "--port", str(port)], home, EXAMPLES))
+            wait_for_port(port, procs[-1])
+        client_home = tmp_path / "client"
+        result = request(client_home, f"http://127.0.0.1:{port_a}/tasks", "-d",
+                         '{"goal": "g", "topics": ["a", "b"]}', "--json-out")
+        assert result.returncode == 0, result.stderr
+        carried = json.loads(result.stdout)
+    finally:
+        os.environ.pop("AGENT_SERVICE_URL", None)
+        for p in procs:
+            p.terminate()
+            p.wait(10)
+    assert payload_names(carried) == EXPECTED_SERVICE_TREE
+    for home in ("machine_a", "machine_b"):
+        runs = tmp_path / home / "runs"
+        assert not runs.exists() or not any(runs.iterdir())
+
+
+def test_service_without_linewatch_returns_lineage_in_body(lw_home):
+    port = free_port()
+    proc = subprocess.Popen([sys.executable, os.path.join(EXAMPLES, "foreign_agent.py"), str(port)],
+                            env=dict(os.environ, LINEWATCH_DISABLE="1"))
+    try:
+        wait_for_port(port, proc)
+        result = request(lw_home, f"http://127.0.0.1:{port}/review", "--carry", "body", "--instruct", "note",
+                         "-d", '{"text": "hello"}', "--json-out")
+    finally:
+        proc.terminate()
+        proc.wait(10)
+    assert result.returncode == 0, result.stderr
+    assert payload_names(json.loads(result.stdout)) == [("mock request", [("reviewer", [("summarizer", [])])])]
 
 
 def test_flask_service_end_to_end(lw_home, tmp_path):
@@ -229,5 +282,5 @@ def test_request_to_system_without_recording_says_so(lw_home, tmp_path):
     finally:
         proc.terminate()
         proc.wait(10)
-    assert "recorded nothing" in result.stderr
+    assert "No lineage came back" in result.stderr
     assert len(list_runs()) == 1  # just the client side

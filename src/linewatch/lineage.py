@@ -43,6 +43,9 @@ _current: contextvars.ContextVar[Optional[int]] = contextvars.ContextVar("linewa
 # call in another process that sent the request ("<run id>:<call id>").
 _trace: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("linewatch_trace", default=None)
 _remote_parent: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("linewatch_remote_parent", default=None)
+# The lineage record carried inside the request (carry.Payload), and our current entry in it.
+_payload: contextvars.ContextVar[Any] = contextvars.ContextVar("linewatch_payload", default=None)
+_payload_parent: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("linewatch_payload_parent", default=None)
 _recorder: Optional["Recorder"] = None
 _decorated_codes: set = set()
 
@@ -103,8 +106,9 @@ def code_args(code: Any, local_vars: Dict[str, Any]) -> Dict[str, Any]:
 class Recorder:
     def __init__(self, patterns: Sequence[str] = (), max_len: int = 200, run_id: Optional[str] = None,
                  measure: bool = True, only_traced: bool = False, trace_all: bool = False,
-                 web: bool = True) -> None:
+                 web: bool = True, files: bool = True) -> None:
         self.patterns = list(patterns)
+        self.files = files  # False: only fill the in-request lineage record, write no run files
         # only_traced: record only calls made while handling a traced request.
         # trace_all: give every incoming web request a trace, not just those sent by linewatch.
         self.only_traced = only_traced
@@ -149,6 +153,8 @@ class Recorder:
     def _write_header(self) -> None:
         # Written lazily so processes that never call an agent leave no run file.
         self._header_written = True
+        if not self.files:
+            return
         self.write({"type": "run", "run": self.run_id, "pid": self.pid, "argv": sys.argv[:12],
                     "patterns": self.patterns, "t": self._started_at})
 
@@ -179,7 +185,7 @@ class Recorder:
         trace = _trace.get()
         if self.only_traced and trace is None:
             return None
-        if not self._header_written:
+        if not self._header_written and self.files:
             self._write_header()
         call_id = next(self._ids)
         parent = _current.get()
@@ -203,7 +209,15 @@ class Recorder:
             event["trace"] = trace
             if parent is None and _remote_parent.get():
                 event["remote_parent"] = _remote_parent.get()
-        self.write(event)
+        payload = _payload.get()
+        if payload is not None:
+            summary = ", ".join(f"{k}={v}" for k, v in event["args"].items())
+            entry = payload.begin(agent, _payload_parent.get(), summary, where=service_name() if parent is None else None)
+            info["pentry"] = entry
+            info["ptoken"] = _payload_parent.set(entry)
+            info["payload"] = payload
+        if self.files:
+            self.write(event)
         return call_id, token, info
 
     def end_call(self, call_id: int, token: Any, info: Dict[str, Any], result: Any = None,
@@ -213,6 +227,18 @@ class Recorder:
             _current.reset(token)
         except (ValueError, RuntimeError):
             _current.set(parent)  # ended in another context (e.g. a cancelled task)
+        payload = info.get("payload")
+        if payload is not None:
+            if error is not None:
+                payload.end(info["pentry"], error=f"{type(error).__name__}: {error}")
+            else:
+                payload.end(info["pentry"], result=result)
+            try:
+                _payload_parent.reset(info["ptoken"])
+            except (ValueError, RuntimeError):
+                _payload_parent.set(None)
+        if not self.files:
+            return
         usage = self._usage()
         event: Dict[str, Any] = {
             "type": "return", "run": self.run_id, "id": call_id, "t": time.time(),
@@ -462,6 +488,53 @@ def _qualname(code: Any, frame: Any) -> str:
     if isinstance(cls, type):
         return f"{cls.__name__}.{code.co_name}"
     return code.co_name
+
+
+def service_name() -> str:
+    name = os.environ.get("LINEWATCH_SERVICE")
+    if name:
+        return name
+    import socket
+
+    try:
+        return socket.gethostname()
+    except Exception:
+        return "?"
+
+
+def payload_view(payload: Any) -> "Trace":
+    """Turn a carried lineage record into a tree that build_tree() can draw."""
+    from .carry import AGENT_FIELDS
+
+    view = Trace.__new__(Trace)
+    view.trace_id = payload.trace
+    view.since = 0.0
+    view.info = {"argv": [f"trace {payload.trace}"]}
+    view.calls = {}
+    view.roots = []
+    view._positions = {}
+    view.carried = payload
+    for entry in payload.entries.values():
+        e = dict(zip(AGENT_FIELDS, entry))
+        event = {
+            "id": e["id"], "run": "", "parent": None,
+            "remote_parent": f":{e['parent']}" if e["parent"] else None,
+            "agent": e["agent"] or "?", "fn": e["where"] or "",
+            "args": {"": e["input"]} if e["input"] else {},
+            "t": (payload.t0 + (e["start_ms"] or 0)) / 1000.0,
+        }
+        call = Call(event)
+        call.pid = None
+        if e["dur_ms"] is not None:
+            end: Dict[str, Any] = {"duration": e["dur_ms"] / 1000.0}
+            if e["status"] == "err":
+                end["error"] = e["output"] or "error"
+            else:
+                end["result"] = e["output"] or ""
+            call.end = end
+        view.calls[call.key] = call
+    view._link()
+    return view
 
 
 def _loop_running() -> bool:
@@ -771,7 +844,7 @@ def find_run(ref: Optional[str]) -> Optional[str]:
 
 
 def _fmt_args(args: Dict[str, str], width: int) -> str:
-    text = ", ".join(f"{k}={v}" for k, v in args.items())
+    text = ", ".join(f"{k}={v}" if k else str(v) for k, v in args.items())
     return text if len(text) <= width else text[: width - 1] + "…"
 
 
@@ -797,6 +870,11 @@ def build_tree(run: Any, full: bool = False, width: int = 70) -> Any:
     title.append("agent calls", style="bold cyan")
     if isinstance(run, Trace):
         title.append(f"  trace {run.id}", style="dim")
+        carried = getattr(run, "carried", None)
+        if carried is not None:
+            size = len(carried.encode())
+            title.append(f"  (carried in the response: {len(carried.entries)} entries, {size} bytes", style="dim")
+            title.append(f", {carried.dropped} dropped to fit)" if carried.dropped else ")", style="dim")
     else:
         title.append(f"  run {run.id}", style="dim")
         if info.get("argv"):
@@ -907,7 +985,8 @@ def start_from_config() -> Optional[Recorder]:
     if not config or _recorder is not None:
         return None
     rec = Recorder(config["patterns"], max_len=int(config.get("max_len", 200)),
-                   only_traced=bool(config.get("only_traced")), trace_all=bool(config.get("trace_all")))
+                   only_traced=bool(config.get("only_traced")), trace_all=bool(config.get("trace_all")),
+                   files=bool(config.get("files", True)))
     rec.start()
     import atexit
 
