@@ -1,14 +1,14 @@
-"""An agent service that does NOT use linewatch, written with the standard library only.
+"""An agent service that does NOT use inspectai, written with the standard library only.
 
 It follows the lineage payload rules by hand (see docs/lineage-payload.md), the
 way a service in another language, or an LLM agent following the --instruct
-text, would. It accepts the record either in the X-Linewatch-Lineage header or
+text, would. It accepts the record either in the X-Inspectai-Lineage header or
 in the "_lineage" field of the JSON body, adds its entry, calls a sub-agent
 (itself, on /summarize) passing the record on, merges what comes back and
 returns it.
 
     python foreign_agent.py 8020
-    linewatch lineage request http://127.0.0.1:8020/review --carry body -d '{"text": "hello"}'
+    inspectai lineage request http://127.0.0.1:8020/review --carry body -d '{"text": "hello"}'
 """
 
 import json
@@ -42,8 +42,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
         lineage = body.get("_lineage")
-        if lineage is None and self.headers.get("X-Linewatch-Lineage", "").startswith("{"):
-            lineage = json.loads(self.headers["X-Linewatch-Lineage"])
+        if lineage is None and self.headers.get("X-Inspectai-Lineage", "").startswith("{"):
+            lineage = json.loads(self.headers["X-Inspectai-Lineage"])
         text = body.get("text", "")
 
         if self.path == "/review":

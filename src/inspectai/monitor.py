@@ -189,7 +189,7 @@ class Monitor:
         if self.pid != os.getpid():
             self.pid = os.getpid()
             self._reader = None
-        self._thread = threading.Thread(target=self._run, name="linewatch-sampler", daemon=True)
+        self._thread = threading.Thread(target=self._run, name="inspectai-sampler", daemon=True)
         self._thread.start()
         if not getattr(self, "_atexit_registered", False):
             atexit.register(self.close)

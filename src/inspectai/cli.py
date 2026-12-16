@@ -1,4 +1,4 @@
-"""Command-line interface: ``linewatch watch 10 20 train.py`` and friends."""
+"""Command-line interface: ``inspectai watch 10 20 train.py`` and friends."""
 
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ def executable_lines(path: str) -> Set[int]:
 def _parse_watch_args(args: Sequence[str]) -> tuple:
     """Accept ``FROM TO FILE`` (the documented order) or ``FILE FROM TO``."""
     if len(args) != 3:
-        raise SystemExit("usage: linewatch watch FROM_LINE TO_LINE FILE")
+        raise SystemExit("usage: inspectai watch FROM_LINE TO_LINE FILE")
     a, b, c = args
     try:
         return int(a), int(b), c
@@ -47,7 +47,7 @@ def _parse_watch_args(args: Sequence[str]) -> tuple:
     try:
         return int(b), int(c), a
     except ValueError:
-        raise SystemExit("usage: linewatch watch FROM_LINE TO_LINE FILE (line numbers must be integers)")
+        raise SystemExit("usage: inspectai watch FROM_LINE TO_LINE FILE (line numbers must be integers)")
 
 
 def _validate(path: str, start: int, end: int) -> List[str]:
@@ -92,21 +92,21 @@ def cmd_watch(ns: argparse.Namespace) -> int:
         print(f"  Now run your script as usual with this Python ({sys.executable}).")
     else:
         print("  Could not install the start-up hook (site-packages is not writable).")
-        print(f"  Run your script with:  linewatch run {file}")
+        print(f"  Run your script with:  inspectai run {file}")
     if ns.here:
         print("Showing live usage here. Run your script in another terminal. Ctrl+C to stop viewing.")
         from .viewer import run_viewer
 
         return run_viewer(plain=ns.plain)
     if ns.no_window:
-        print("  No window will open; run `linewatch view` in another terminal to see results.")
+        print("  No window will open; run `inspectai view` in another terminal to see results.")
     elif viewer_running():
         print("  A viewer window is already open.")
     elif ensure_viewer(wait=2.0):
         print("  Opened the live viewer in a new terminal window.")
     else:
         print("  Could not open a new terminal window here (no desktop session?).")
-        print("  Run `linewatch view` in another terminal to see live results.")
+        print("  Run `inspectai view` in another terminal to see live results.")
     return 0
 
 
@@ -115,12 +115,12 @@ def cmd_list(ns: argparse.Namespace) -> int:
 
     watches = load_watches()
     if not watches:
-        print("No watches. Add one with: linewatch watch FROM_LINE TO_LINE FILE")
+        print("No watches. Add one with: inspectai watch FROM_LINE TO_LINE FILE")
         return 0
     for w in watches:
         print(f"{w.id}  {w.file}:{w.start}-{w.end}" + (f"  ({w.label})" if w.label else ""))
     if not installed_path():
-        print("\nnote: the start-up hook is not installed; run `linewatch hook install` or use `linewatch run`.")
+        print("\nnote: the start-up hook is not installed; run `inspectai hook install` or use `inspectai run`.")
     return 0
 
 
@@ -165,7 +165,7 @@ def cmd_run(ns: argparse.Namespace) -> int:
     from .tracer import install, uninstall
 
     if not ns.script:
-        raise SystemExit("usage: linewatch run [-l FROM TO] script.py [args...]")
+        raise SystemExit("usage: inspectai run [-l FROM TO] script.py [args...]")
     script = ns.script[0]
     if not os.path.isfile(script):
         raise SystemExit(f"error: no such file: {script}")
@@ -178,7 +178,7 @@ def cmd_run(ns: argparse.Namespace) -> int:
     if not any(w.file == target for w in watches):
         print(f"warning: no watched lines in {script}; add some with -l FROM TO", file=sys.stderr)
     if ns.no_window:
-        os.environ["LINEWATCH_NO_WINDOW"] = "1"
+        os.environ["INSPECTAI_NO_WINDOW"] = "1"
     # The start-up hook may already be watching the registered ranges in this
     # process; replace it so the -l ranges are included.
     uninstall()
@@ -217,7 +217,7 @@ def cmd_doctor(ns: argparse.Namespace) -> int:
     from .registry import home
     from .terminal import _linux_terminal, viewer_command, viewer_running
 
-    print(f"linewatch {__version__} on Python {sys.version.split()[0]} ({sys.executable})")
+    print(f"inspectai {__version__} on Python {sys.version.split()[0]} ({sys.executable})")
     print(f"tracing backend: {'sys.monitoring (low overhead)' if hasattr(sys, 'monitoring') else 'sys.settrace (slower)'}")
     print(f"data directory: {home()}")
     print(f"start-up hook: {installed_path() or 'not installed'}")
@@ -257,7 +257,7 @@ def cmd_lineage_run(ns: argparse.Namespace) -> int:
     from .terminal import open_in_new_terminal
 
     if not ns.script:
-        raise SystemExit("usage: linewatch lineage run [-a PATTERN]... script.py [args...]")
+        raise SystemExit("usage: inspectai lineage run [-a PATTERN]... script.py [args...]")
     script = ns.script[0]
     if not os.path.isfile(script):
         raise SystemExit(f"error: no such file: {script}")
@@ -267,12 +267,12 @@ def cmd_lineage_run(ns: argparse.Namespace) -> int:
     patterns = (ns.agents or []) + ([] if ns.no_defaults else DEFAULT_PATTERNS)
     rec = Recorder(patterns, max_len=ns.max_len)
     if ns.window:
-        if open_in_new_terminal([sys.executable, "-m", "linewatch", "lineage", "show", rec.run_id, "--follow"]):
+        if open_in_new_terminal([sys.executable, "-m", "inspectai", "lineage", "show", rec.run_id, "--follow"]):
             import time
 
             time.sleep(1.0)  # give the window a moment to start
         else:
-            print("linewatch: could not open a new terminal window", file=sys.stderr)
+            print("inspectai: could not open a new terminal window", file=sys.stderr)
     rec.start()
     sys.argv = list(ns.script)
     sys.path.insert(0, os.path.dirname(os.path.abspath(script)))
@@ -284,13 +284,13 @@ def cmd_lineage_run(ns: argparse.Namespace) -> int:
     finally:
         rec.stop()
     if not os.path.exists(rec.path):
-        print(f"\nlinewatch: no agent calls matched {patterns}. Add patterns with -a, e.g. -a '*Planner.plan'.",
+        print(f"\ninspectai: no agent calls matched {patterns}. Add patterns with -a, e.g. -a '*Planner.plan'.",
               file=sys.stderr)
         return code
     if not ns.quiet:
         print(file=sys.stderr)
         _print_run(rec.path, ns)
-    print(f"\nrun id: {rec.run_id}   (linewatch lineage show {rec.run_id})", file=sys.stderr)
+    print(f"\nrun id: {rec.run_id}   (inspectai lineage show {rec.run_id})", file=sys.stderr)
     return code
 
 
@@ -303,7 +303,7 @@ def _follow_trace(trace_id: str, ns: argparse.Namespace) -> int:
     from .lineage import Trace, build_tree
 
     console = Console()
-    console.set_window_title(f"linewatch trace {trace_id}")
+    console.set_window_title(f"inspectai trace {trace_id}")
     trace = Trace(trace_id)
     try:
         with Live(build_tree(trace, full=ns.full, width=ns.width), console=console, refresh_per_second=8) as live:
@@ -345,7 +345,7 @@ def cmd_lineage_show(ns: argparse.Namespace) -> int:
         from rich.live import Live
 
         console = Console()
-        console.set_window_title("linewatch lineage")
+        console.set_window_title("inspectai lineage")
         path = find_run(ns.run) if ns.run != "latest" else None
         target = ns.run if ns.run != "latest" else None
         try:
@@ -371,7 +371,7 @@ def cmd_lineage_show(ns: argparse.Namespace) -> int:
             return 0
     path = find_run(ns.run)
     if path is None:
-        print("No recorded runs. Record one with: linewatch lineage run script.py", file=sys.stderr)
+        print("No recorded runs. Record one with: inspectai lineage run script.py", file=sys.stderr)
         return 1
     _print_run(path, ns)
     return 0
@@ -401,7 +401,7 @@ def cmd_lineage_traces(ns: argparse.Namespace) -> int:
 
     traces = recent_traces(ns.limit)
     if not traces:
-        print("No traced requests yet. Send one with: linewatch lineage request URL")
+        print("No traced requests yet. Send one with: inspectai lineage request URL")
         return 0
     for trace_id, t, first in traces:
         print(f"{trace_id}  {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(t))}  {first}")
@@ -480,7 +480,7 @@ def cmd_lineage_request(ns: argparse.Namespace) -> int:
     if ns.window:
         from .terminal import open_in_new_terminal
 
-        open_in_new_terminal([sys.executable, "-m", "linewatch", "lineage", "show", "--trace", trace_id, "--follow"])
+        open_in_new_terminal([sys.executable, "-m", "inspectai", "lineage", "show", "--trace", trace_id, "--follow"])
     print(f"→ {method} {ns.url}   trace {trace_id}", file=sys.stderr)
     status: Optional[int] = None
     try:
@@ -522,7 +522,7 @@ def cmd_lineage_request(ns: argparse.Namespace) -> int:
             print(json.dumps(payload.to_dict(), indent=2))
         else:
             _print_run(payload_view(payload), ns)
-        print(f"\ntrace id: {trace_id}   (linewatch lineage show --trace {trace_id})", file=sys.stderr)
+        print(f"\ntrace id: {trace_id}   (inspectai lineage show --trace {trace_id})", file=sys.stderr)
         return 0 if status is not None and status < 400 else 1
 
     # 2. No record came back: fall back to run files written by services on this machine.
@@ -538,13 +538,13 @@ def cmd_lineage_request(ns: argparse.Namespace) -> int:
     if len(trace.calls) <= 1:
         print(
             "No lineage came back in the response, and no service on this machine recorded this request.\n"
-            "Python services: start them with `linewatch lineage serve -- ...` (linewatch installed in their "
+            "Python services: start them with `inspectai lineage serve -- ...` (inspectai installed in their "
             "environment). Other agents: they must return the \"_lineage\" record (see `--instruct`, and "
             "docs/lineage-payload.md).",
             file=sys.stderr,
         )
     _print_run(trace, ns)
-    print(f"\ntrace id: {trace_id}   (linewatch lineage show --trace {trace_id})", file=sys.stderr)
+    print(f"\ntrace id: {trace_id}   (inspectai lineage show --trace {trace_id})", file=sys.stderr)
     return 0 if status is not None and status < 400 else 1
 
 
@@ -560,8 +560,8 @@ def cmd_lineage_serve(ns: argparse.Namespace) -> int:
     if cmd and cmd[0] == "--":
         cmd = cmd[1:]
     if not cmd:
-        raise SystemExit("usage: linewatch lineage serve [-a PATTERN]... -- COMMAND [ARGS...]\n"
-                         "  e.g. linewatch lineage serve -- uvicorn app:app --port 8000")
+        raise SystemExit("usage: inspectai lineage serve [-a PATTERN]... -- COMMAND [ARGS...]\n"
+                         "  e.g. inspectai lineage serve -- uvicorn app:app --port 8000")
     if cmd[0].endswith(".py"):
         cmd = [sys.executable, *cmd]
     elif shutil.which(cmd[0]) is None:
@@ -573,9 +573,9 @@ def cmd_lineage_serve(ns: argparse.Namespace) -> int:
               "trace_all": ns.all_requests, "files": not ns.no_files}
     env = dict(os.environ)
     env[ENV_CONFIG] = json.dumps(config)
-    print(f"linewatch: recording agent calls for traced requests ({', '.join(patterns) or 'decorated functions only'})",
+    print(f"inspectai: recording agent calls for traced requests ({', '.join(patterns) or 'decorated functions only'})",
           file=sys.stderr)
-    print("linewatch: send a mock request with: linewatch lineage request URL -d '{...}'", file=sys.stderr)
+    print("inspectai: send a mock request with: inspectai lineage request URL -d '{...}'", file=sys.stderr)
     try:
         return subprocess.call(cmd, env=env)
     except KeyboardInterrupt:
@@ -593,9 +593,9 @@ def cmd_lineage_watch(ns: argparse.Namespace) -> int:
     for p in patterns:
         print(f"  {p}")
     if hook:
-        print("Run your program as usual, then: linewatch lineage show")
+        print("Run your program as usual, then: inspectai lineage show")
     else:
-        print("Could not install the start-up hook; use `linewatch lineage run script.py` instead.")
+        print("Could not install the start-up hook; use `inspectai lineage run script.py` instead.")
     return 0
 
 
@@ -623,13 +623,13 @@ def _add_show_args(p: argparse.ArgumentParser) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        prog="linewatch",
+        prog="inspectai",
         description="Measure CPU, memory and GPU usage while specific lines of a Python file run.",
     )
-    p.add_argument("--version", action="version", version=f"linewatch {__version__}")
+    p.add_argument("--version", action="version", version=f"inspectai {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
 
-    w = sub.add_parser("watch", help="watch a line range: linewatch watch FROM_LINE TO_LINE FILE")
+    w = sub.add_parser("watch", help="watch a line range: inspectai watch FROM_LINE TO_LINE FILE")
     w.add_argument("spec", nargs=3, metavar="ARG", help="FROM_LINE TO_LINE FILE")
     w.add_argument("--label", help="a name to show in the viewer")
     w.add_argument("--no-window", action="store_true", help="never open a viewer window automatically")
@@ -696,7 +696,7 @@ def build_parser() -> argparse.ArgumentParser:
     lq.add_argument("--timeout", type=float, default=120.0, help="give up after this many seconds")
     lq.add_argument("--max-len", type=int, default=200)
     lq.add_argument("--carry", choices=["header", "body", "both"], default="header",
-                    help="send the lineage record in the X-Linewatch-Lineage header (default), "
+                    help="send the lineage record in the X-Inspectai-Lineage header (default), "
                          "in the JSON body as \"_lineage\", or both")
     lq.add_argument("--instruct", metavar="FIELD",
                     help="append the lineage instructions for LLM agents to this string field of the JSON body "

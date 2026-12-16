@@ -1,11 +1,11 @@
 """Follow one request through a running system.
 
-``linewatch lineage request`` sends a request carrying two headers:
+``inspectai lineage request`` sends a request carrying two headers:
 
-* ``X-Linewatch-Trace``: an id shared by everything that happens for this request,
-* ``X-Linewatch-Parent``: the call that caused it (``<run id>:<call id>``).
+* ``X-Inspectai-Trace``: an id shared by everything that happens for this request,
+* ``X-Inspectai-Parent``: the call that caused it (``<run id>:<call id>``).
 
-Inside the system (started with ``linewatch lineage serve`` or the start-up
+Inside the system (started with ``inspectai lineage serve`` or the start-up
 hook) we hook the web framework so each incoming request with these headers
 becomes a "request" node, and every agent call made while handling it is
 recorded under it. Outgoing HTTP calls made by ``requests``, ``httpx`` or
@@ -27,8 +27,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import lineage
 
-TRACE_HEADER = "X-Linewatch-Trace"
-PARENT_HEADER = "X-Linewatch-Parent"
+TRACE_HEADER = "X-Inspectai-Trace"
+PARENT_HEADER = "X-Inspectai-Parent"
 from .carry import HEADER as LINEAGE_HEADER, Payload  # noqa: E402
 
 
@@ -158,7 +158,7 @@ def asgi_middleware(app: Callable) -> Callable:
         _end_request(state, status[0])
         return result
 
-    wrapped.__linewatch__ = True  # type: ignore[attr-defined]
+    wrapped.__inspectai__ = True  # type: ignore[attr-defined]
     return wrapped
 
 
@@ -167,9 +167,9 @@ def wsgi_middleware(app: Callable) -> Callable:
         if lineage.active() is None:
             return app(environ, start_response)
         state = _begin_request(
-            environ.get("HTTP_X_LINEWATCH_TRACE"), environ.get("HTTP_X_LINEWATCH_PARENT"),
+            environ.get("HTTP_X_INSPECTAI_TRACE"), environ.get("HTTP_X_INSPECTAI_PARENT"),
             environ.get("REQUEST_METHOD", "?"), environ.get("PATH_INFO", "?"), environ.get("QUERY_STRING", ""),
-            environ.get("HTTP_X_LINEWATCH_LINEAGE"),
+            environ.get("HTTP_X_INSPECTAI_LINEAGE"),
         )
         if state is None:
             return app(environ, start_response)
@@ -190,7 +190,7 @@ def wsgi_middleware(app: Callable) -> Callable:
         _end_request(state, status[0])
         return body
 
-    wrapped.__linewatch__ = True  # type: ignore[attr-defined]
+    wrapped.__inspectai__ = True  # type: ignore[attr-defined]
     return wrapped
 
 
@@ -200,7 +200,7 @@ def wsgi_middleware(app: Callable) -> Callable:
 
 def _patch_asgi_class(cls: Any) -> None:
     original = cls.__call__
-    if getattr(original, "__linewatch__", False):
+    if getattr(original, "__inspectai__", False):
         return
 
     async def __call__(self, scope, receive, send):
@@ -209,19 +209,19 @@ def _patch_asgi_class(cls: Any) -> None:
 
         return await asgi_middleware(inner)(scope, receive, send)
 
-    __call__.__linewatch__ = True  # type: ignore[attr-defined]
+    __call__.__inspectai__ = True  # type: ignore[attr-defined]
     cls.__call__ = __call__
 
 
 def _patch_wsgi_method(cls: Any, name: str) -> None:
     original = getattr(cls, name)
-    if getattr(original, "__linewatch__", False):
+    if getattr(original, "__inspectai__", False):
         return
 
     def method(self, environ, start_response):
         return wsgi_middleware(lambda e, s: original(self, e, s))(environ, start_response)
 
-    method.__linewatch__ = True  # type: ignore[attr-defined]
+    method.__inspectai__ = True  # type: ignore[attr-defined]
     setattr(cls, name, method)
 
 
@@ -243,7 +243,7 @@ def _patch_django_asgi(mod: Any) -> None:
 
 def _patch_requests(mod: Any) -> None:
     original = mod.Session.request
-    if getattr(original, "__linewatch__", False):
+    if getattr(original, "__inspectai__", False):
         return
 
     def request(self, method, url, *args, **kwargs):
@@ -258,14 +258,14 @@ def _patch_requests(mod: Any) -> None:
             merge_response_header(response.headers.get(LINEAGE_HEADER))
         return response
 
-    request.__linewatch__ = True  # type: ignore[attr-defined]
+    request.__inspectai__ = True  # type: ignore[attr-defined]
     mod.Session.request = request
 
 
 def _patch_httpx(mod: Any) -> None:
     for cls_name in ("Client", "AsyncClient"):
         cls = getattr(mod, cls_name, None)
-        if cls is None or getattr(cls.send, "__linewatch__", False):
+        if cls is None or getattr(cls.send, "__inspectai__", False):
             continue
         original = cls.send
 
@@ -284,14 +284,14 @@ def _patch_httpx(mod: Any) -> None:
                 merge_response_header(response.headers.get(LINEAGE_HEADER))
                 return response
 
-        send.__linewatch__ = True  # type: ignore[attr-defined]
+        send.__inspectai__ = True  # type: ignore[attr-defined]
         cls.send = send
 
 
 def _patch_aiohttp(mod: Any) -> None:
     cls = mod.ClientSession
     original = cls._request
-    if getattr(original, "__linewatch__", False):
+    if getattr(original, "__inspectai__", False):
         return
 
     async def _request(self, method, url, *args, **kwargs):
@@ -306,7 +306,7 @@ def _patch_aiohttp(mod: Any) -> None:
             merge_response_header(response.headers.get(LINEAGE_HEADER))
         return response
 
-    _request.__linewatch__ = True  # type: ignore[attr-defined]
+    _request.__inspectai__ = True  # type: ignore[attr-defined]
     cls._request = _request
 
 
@@ -371,7 +371,7 @@ def install() -> None:
 
 def send_request(url: str, method: str = "GET", data: Optional[bytes] = None, headers: Optional[Dict[str, str]] = None,
                  timeout: float = 60.0) -> Tuple[int, Dict[str, str], bytes]:
-    """Plain HTTP client used by ``linewatch lineage request`` (standard library only)."""
+    """Plain HTTP client used by ``inspectai lineage request`` (standard library only)."""
     import urllib.error
     import urllib.request
 

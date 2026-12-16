@@ -1,12 +1,12 @@
-"""A mock agentic web service for trying `linewatch lineage request`.
+"""A mock agentic web service for trying `inspectai lineage request`.
 
 POST /tasks runs an orchestrator agent. It calls a researcher agent in-process
 for each topic, then calls the writer agent through HTTP (POST /agents/write),
 the way a separate agent service would be called. No real model is used.
 
     pip install fastapi uvicorn requests
-    linewatch lineage serve -- uvicorn agent_service:app --port 8000      # terminal 1 (in examples/)
-    linewatch lineage request http://127.0.0.1:8000/tasks \\
+    inspectai lineage serve -- uvicorn agent_service:app --port 8000      # terminal 1 (in examples/)
+    inspectai lineage request http://127.0.0.1:8000/tasks \\
         -d '{"goal": "Brief on battery storage", "topics": ["cost trends", "grid deployments"]}'
 """
 

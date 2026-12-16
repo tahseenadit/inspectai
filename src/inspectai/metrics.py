@@ -11,7 +11,7 @@ import psutil
 
 
 class GpuReader:
-    """NVIDIA GPU usage through NVML (``pip install linewatch[gpu]``).
+    """NVIDIA GPU usage through NVML (``pip install inspectai[gpu]``).
 
     Utilization is per device (NVML does not split it by process); memory is
     reported both for this process and for the whole device.

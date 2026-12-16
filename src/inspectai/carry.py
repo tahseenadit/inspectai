@@ -17,7 +17,7 @@ Wire format (version 1), JSON::
 * ``status`` is ``"ok"`` or ``"err"``; ``input``/``output`` are short previews.
 * ``where`` names the service or host (optional).
 
-Transport: the ``X-Linewatch-Lineage`` HTTP header on requests and responses,
+Transport: the ``X-Inspectai-Lineage`` HTTP header on requests and responses,
 or a ``"_lineage"`` field in a JSON body. A value starting with ``z:`` is
 zlib-compressed, base64url-encoded JSON.
 
@@ -37,9 +37,9 @@ import uuid
 import zlib
 from typing import Any, Dict, List, Optional
 
-HEADER = "X-Linewatch-Lineage"
+HEADER = "X-Inspectai-Lineage"
 BODY_FIELD = "_lineage"
-DEFAULT_BUDGET = int(os.environ.get("LINEWATCH_LINEAGE_BUDGET", "4096"))
+DEFAULT_BUDGET = int(os.environ.get("INSPECTAI_LINEAGE_BUDGET", "4096"))
 PREVIEW = 60
 
 # entry positions
@@ -238,7 +238,7 @@ def find_in_body(obj: Any, depth: int = 0) -> Optional[Payload]:
 
 
 # ---------------------------------------------------------------------------
-# helpers for transports linewatch does not hook (queues, custom RPC, message dicts)
+# helpers for transports inspectai does not hook (queues, custom RPC, message dicts)
 
 
 def current() -> Optional[Payload]:
@@ -268,7 +268,7 @@ def merge_from(message: Any) -> None:
 class continue_from:
     """Continue a lineage record received outside HTTP, e.g. in a queue worker.
 
-        with linewatch.carry.continue_from(message) as payload:
+        with inspectai.carry.continue_from(message) as payload:
             handle(message)
         reply["_lineage"] = payload.to_dict()   # send it back with the reply
     """

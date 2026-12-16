@@ -1,6 +1,6 @@
-"""A small script to try linewatch on.
+"""A small script to try inspectai on.
 
-    linewatch watch 14 20 examples/demo.py
+    inspectai watch 14 20 examples/demo.py
     python examples/demo.py
 """
 import time

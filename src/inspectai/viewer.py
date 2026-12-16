@@ -1,4 +1,4 @@
-"""The live viewer that runs in its own terminal window (``linewatch view``)."""
+"""The live viewer that runs in its own terminal window (``inspectai view``)."""
 
 from __future__ import annotations
 
@@ -214,7 +214,7 @@ def follow(
                 except ValueError:
                     continue
             continue
-        # Handle truncation / replacement (``linewatch clear --events``).
+        # Handle truncation / replacement (``inspectai clear --events``).
         try:
             st = os.stat(path)
             if st.st_ino != inode or st.st_size < pos:
@@ -257,9 +257,9 @@ def _render(state: ViewerState, width: int = 160) -> Any:
 
     watches = load_watches()
     header = Text()
-    header.append("linewatch", style="bold cyan")
+    header.append("inspectai", style="bold cyan")
     header.append(f"  watching {len(watches)} range(s): ", style="dim")
-    header.append(", ".join(f"{w.describe()} [{w.id}]" for w in watches) or "none (add one with `linewatch watch`)")
+    header.append(", ".join(f"{w.describe()} [{w.id}]" for w in watches) or "none (add one with `inspectai watch`)")
 
     # On narrow terminals drop the less important columns instead of wrapping.
     wide = width >= 120
@@ -351,7 +351,7 @@ def run_viewer(plain: bool = False, from_start: bool = False, stop_after: Option
 
     try:
         if plain:
-            print(f"linewatch viewer: following {path}", flush=True)
+            print(f"inspectai viewer: following {path}", flush=True)
             for event in events():
                 if event is not None:
                     print(describe_event(event), flush=True)
@@ -362,7 +362,7 @@ def run_viewer(plain: bool = False, from_start: bool = False, stop_after: Option
 
         state = ViewerState()
         console = Console()
-        console.set_window_title("linewatch")
+        console.set_window_title("inspectai")
         with Live(_render(state, console.width), console=console, refresh_per_second=8, screen=False) as live:
             last = 0.0
             for event in events():

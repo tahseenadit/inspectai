@@ -5,7 +5,7 @@ Two backends:
 * ``sys.monitoring`` (Python 3.12+). Line events are switched on only for code
   objects from the watched files whose lines overlap a watched range, so the
   rest of the program runs at full speed.
-* ``sys.settrace`` (Python 3.9-3.11, or ``LINEWATCH_BACKEND=settrace``). A
+* ``sys.settrace`` (Python 3.9-3.11, or ``INSPECTAI_BACKEND=settrace``). A
   global trace function is called on every Python function call, which slows
   call-heavy programs down noticeably.
 
@@ -25,7 +25,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from .monitor import Monitor
 from .registry import Watch, normalize_file
 
-_TOOL_NAME = "linewatch"
+_TOOL_NAME = "inspectai"
 
 
 def _code_line_span(code: Any) -> Tuple[int, int]:
@@ -117,7 +117,7 @@ class Tracer:
     # ----- install / uninstall -----
 
     def start(self, backend: Optional[str] = None) -> str:
-        backend = backend or os.environ.get("LINEWATCH_BACKEND") or ""
+        backend = backend or os.environ.get("INSPECTAI_BACKEND") or ""
         if backend != "settrace" and hasattr(sys, "monitoring"):
             if self._start_monitoring():
                 self.backend = "monitoring"
@@ -219,7 +219,7 @@ class Tracer:
         mon.register_callback(tool_id, ev.PY_RETURN, py_exit)
         mon.register_callback(tool_id, ev.PY_YIELD, py_exit)
         mon.set_events(tool_id, ev.PY_START)
-        # Code that is already running (e.g. the module that called linewatch.watch())
+        # Code that is already running (e.g. the module that called inspectai.watch())
         # never gets a PY_START, so switch it on by hand.
         frame = getframe(1)
         while frame is not None:

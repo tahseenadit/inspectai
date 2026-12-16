@@ -1,7 +1,7 @@
 """Where watches, events and viewer state are stored on disk.
 
-Everything lives under one directory (``~/.linewatch`` by default, or
-``$LINEWATCH_HOME``) so that the CLI, the hook running inside your script and
+Everything lives under one directory (``~/.inspectai`` by default, or
+``$INSPECTAI_HOME``) so that the CLI, the hook running inside your script and
 the viewer window can find each other without any network setup.
 """
 
@@ -17,7 +17,7 @@ from typing import List, Optional
 
 
 def home() -> str:
-    path = os.environ.get("LINEWATCH_HOME") or os.path.join(os.path.expanduser("~"), ".linewatch")
+    path = os.environ.get("INSPECTAI_HOME") or os.path.join(os.path.expanduser("~"), ".inspectai")
     return os.path.abspath(path)
 
 

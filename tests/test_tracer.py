@@ -7,9 +7,9 @@ import time
 
 import pytest
 
-from linewatch.monitor import EventWriter, Monitor
-from linewatch.registry import Watch, events_path, normalize_file
-from linewatch.tracer import Tracer
+from inspectai.monitor import EventWriter, Monitor
+from inspectai.registry import Watch, events_path, normalize_file
+from inspectai.tracer import Tracer
 
 from .conftest import read_events
 

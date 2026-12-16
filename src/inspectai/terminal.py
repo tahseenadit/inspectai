@@ -28,20 +28,20 @@ def viewer_running() -> bool:
         if proc.status() == psutil.STATUS_ZOMBIE:
             return False
         # Guard against the pid having been reused by an unrelated process.
-        return any("linewatch" in part for part in proc.cmdline())
+        return any("inspectai" in part for part in proc.cmdline())
     except Exception:
         return False
 
 
 def viewer_command() -> List[str]:
-    return [sys.executable, "-m", "linewatch", "view"]
+    return [sys.executable, "-m", "inspectai", "view"]
 
 
 def _linux_terminal(cmd: List[str]) -> Optional[List[str]]:
     if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
         return None
     line = shlex.join(cmd)
-    preferred = os.environ.get("LINEWATCH_TERMINAL") or os.environ.get("TERMINAL")
+    preferred = os.environ.get("INSPECTAI_TERMINAL") or os.environ.get("TERMINAL")
     candidates = [
         ("gnome-terminal", ["--geometry=150x32", "--", *cmd]),
         ("konsole", ["-e", *cmd]),
@@ -106,7 +106,7 @@ def ensure_viewer(wait: float = 0.0) -> bool:
     Several processes (for example DataLoader workers) may reach the watched
     lines at once; a lock file makes sure only one of them opens a window.
     """
-    if os.environ.get("LINEWATCH_NO_WINDOW"):
+    if os.environ.get("INSPECTAI_NO_WINDOW"):
         return False
     if viewer_running():
         return True

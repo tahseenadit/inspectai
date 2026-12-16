@@ -2,8 +2,8 @@
 
 Python runs ``import`` lines found in ``*.pth`` files in site-packages at
 start-up (this is how coverage.py measures subprocesses). We drop a one-line
-file there that loads ``linewatch._bootstrap``. The line is wrapped in
-try/except so that uninstalling linewatch without removing the hook never
+file there that loads ``inspectai._bootstrap``. The line is wrapped in
+try/except so that uninstalling inspectai without removing the hook never
 prints errors.
 """
 
@@ -14,8 +14,8 @@ import site
 import sysconfig
 from typing import List, Optional
 
-PTH_NAME = "linewatch-hook.pth"
-PTH_LINE = 'import sys; exec("try:\\n import linewatch._bootstrap\\nexcept Exception:\\n pass")\n'
+PTH_NAME = "inspectai-hook.pth"
+PTH_LINE = 'import sys; exec("try:\\n import inspectai._bootstrap\\nexcept Exception:\\n pass")\n'
 
 
 def candidate_dirs() -> List[str]:

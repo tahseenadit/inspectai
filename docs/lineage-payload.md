@@ -1,8 +1,8 @@
-# The linewatch lineage payload (version 1)
+# The inspectai lineage payload (version 1)
 
 A small JSON record that travels **with** a request through an agentic system and comes back **with** the response. Every agent adds one entry for itself, so the caller gets the whole call tree back without any shared storage. That works across machines, containers, languages and vendors.
 
-Python services started with `linewatch lineage serve` follow these rules automatically. Anything else (another language, a hosted agent, an LLM agent) can follow them by hand. The rules fit in a prompt: see `--instruct` below.
+Python services started with `inspectai lineage serve` follow these rules automatically. Anything else (another language, a hosted agent, an LLM agent) can follow them by hand. The rules fit in a prompt: see `--instruct` below.
 
 ## Format
 
@@ -33,7 +33,7 @@ In each entry, `id` is a short random id (6 hex characters is enough). `parent` 
 
 ## Rules for an agent
 
-1. When a request arrives, read the record from the `X-Linewatch-Lineage` header or from the `"_lineage"` field of the JSON body.
+1. When a request arrives, read the record from the `X-Inspectai-Lineage` header or from the `"_lineage"` field of the JSON body.
 2. Append your entry, using `c` as its parent.
 3. Whenever you call another agent or tool, send it the whole record with `c` set to your entry id.
 4. Add every entry from the record you get back whose `id` you don't have yet.
@@ -41,16 +41,16 @@ In each entry, `id` is a short random id (6 hex characters is enough). `parent` 
 
 ## Size
 
-The record stays small. With 60-character previews, an entry takes about 100 to 150 bytes, so 4 KB holds about 30 entries with previews, or about 100 without them. To stay under the cap, which defaults to 4096 bytes and is set with `--budget` or `LINEWATCH_LINEAGE_BUDGET`, linewatch first drops previews, longest first. It then drops finished leaf entries, oldest first, and counts them in `x`. In a header, a value that starts with `z:` is zlib-compressed JSON in base64url, which is usually 2 to 3 times smaller.
+The record stays small. With 60-character previews, an entry takes about 100 to 150 bytes, so 4 KB holds about 30 entries with previews, or about 100 without them. To stay under the cap, which defaults to 4096 bytes and is set with `--budget` or `INSPECTAI_LINEAGE_BUDGET`, inspectai first drops previews, longest first. It then drops finished leaf entries, oldest first, and counts them in `x`. In a header, a value that starts with `z:` is zlib-compressed JSON in base64url, which is usually 2 to 3 times smaller.
 
 ## LLM agents
 
-`linewatch lineage request URL --carry body --instruct prompt -d '{"prompt": "..."}'` puts the record into the body as `"_lineage"` and appends instructions to the `prompt` field. The instructions tell the model to add its entry, pass the record and these same instructions to every agent it calls, merge what comes back, and return the record. linewatch also finds a record that the model wrote inside its text answer. How reliable this is depends on the model and the framework, so prefer automatic propagation (Python services) or code, as in `examples/foreign_agent.py`, wherever you control the agent.
+`inspectai lineage request URL --carry body --instruct prompt -d '{"prompt": "..."}'` puts the record into the body as `"_lineage"` and appends instructions to the `prompt` field. The instructions tell the model to add its entry, pass the record and these same instructions to every agent it calls, merge what comes back, and return the record. inspectai also finds a record that the model wrote inside its text answer. How reliable this is depends on the model and the framework, so prefer automatic propagation (Python services) or code, as in `examples/foreign_agent.py`, wherever you control the agent.
 
 ## Queues and custom transports
 
 ```python
-from linewatch import carry
+from inspectai import carry
 
 message = carry.attach({"job": 42})            # producer: put the current record into the message
 with carry.continue_from(message) as record:   # consumer: continue it

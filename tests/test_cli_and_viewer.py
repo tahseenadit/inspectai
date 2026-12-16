@@ -5,9 +5,9 @@ import textwrap
 
 import pytest
 
-from linewatch import cli, hook, registry
-from linewatch.metrics import MetricsReader
-from linewatch.viewer import ViewerState, describe_event, fmt_bytes, follow, sparkline
+from inspectai import cli, hook, registry
+from inspectai.metrics import MetricsReader
+from inspectai.viewer import ViewerState, describe_event, fmt_bytes, follow, sparkline
 
 from .conftest import read_events
 
@@ -63,12 +63,12 @@ def test_watch_command_registers_and_installs_hook(write_script, tmp_path, capsy
 
 def test_pth_line_is_harmless_when_package_missing():
     # Simulate an uninstalled package: the .pth line must not raise.
-    code = hook.PTH_LINE.replace("linewatch._bootstrap", "linewatch_does_not_exist._bootstrap")
+    code = hook.PTH_LINE.replace("inspectai._bootstrap", "inspectai_does_not_exist._bootstrap")
     exec(code, {})
 
 
 def _run_python(code, env_home, cwd):
-    env = dict(os.environ, LINEWATCH_HOME=str(env_home), LINEWATCH_NO_WINDOW="1")
+    env = dict(os.environ, INSPECTAI_HOME=str(env_home), INSPECTAI_NO_WINDOW="1")
     return subprocess.run([sys.executable, "-c", code], env=env, cwd=cwd, capture_output=True, text=True, timeout=60)
 
 
@@ -117,9 +117,9 @@ def test_run_command_end_to_end(lw_home, write_script, tmp_path):
         sys.exit(3)
         """
     )
-    env = dict(os.environ, LINEWATCH_HOME=str(lw_home), LINEWATCH_DISABLE="1")
+    env = dict(os.environ, INSPECTAI_HOME=str(lw_home), INSPECTAI_DISABLE="1")
     proc = subprocess.run(
-        [sys.executable, "-m", "linewatch", "run", "--no-window", "-l", "3", "3", script],
+        [sys.executable, "-m", "inspectai", "run", "--no-window", "-l", "3", "3", script],
         env=env, capture_output=True, text=True, timeout=60,
     )
     assert proc.returncode == 3, proc.stderr
@@ -173,7 +173,7 @@ def test_follow_reads_appended_lines(tmp_path):
 def test_dashboard_renders(width):
     from rich.console import Console
 
-    from linewatch.viewer import _render
+    from inspectai.viewer import _render
 
     state = ViewerState()
     base = {"pid": 7, "watch": "w", "where": "train.py:10-20", "session": 1}

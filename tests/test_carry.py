@@ -1,6 +1,6 @@
 import json
 
-from linewatch.carry import BODY_FIELD, INSTRUCTION, Payload, continue_from, find_in_body
+from inspectai.carry import BODY_FIELD, INSTRUCTION, Payload, continue_from, find_in_body
 
 
 def test_roundtrip_and_compression():
@@ -54,7 +54,7 @@ def test_find_in_body_variants():
 
 
 def test_continue_from_queue_message():
-    from linewatch.lineage import Recorder
+    from inspectai.lineage import Recorder
 
     p = Payload("q1")
     root = p.begin("producer", None)

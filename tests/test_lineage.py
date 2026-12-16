@@ -10,9 +10,9 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-import linewatch
-from linewatch import lineage
-from linewatch.lineage import Recorder, Run, list_runs
+import inspectai
+from inspectai import lineage
+from inspectai.lineage import Recorder, Run, list_runs
 
 EXAMPLE = os.path.join(os.path.dirname(__file__), "..", "examples", "agents_demo.py")
 AUTO = pytest.mark.skipif(not hasattr(sys, "monitoring"), reason="pattern tracking of async code needs 3.12+")
@@ -135,16 +135,16 @@ def test_async_gather_parents():
 
 
 def test_decorator_sync_and_async_and_noop_when_off():
-    @linewatch.agent("planner")
+    @inspectai.agent("planner")
     def plan(goal, steps=2):
         return execute(goal)
 
-    @linewatch.agent()
+    @inspectai.agent()
     async def execute_async(goal):
         await asyncio.sleep(0)
         return goal.upper()
 
-    @linewatch.agent("executor")
+    @inspectai.agent("executor")
     def execute(goal):
         return asyncio.run(execute_async(goal))
 
@@ -172,7 +172,7 @@ def test_no_calls_means_no_run_file():
 
 @AUTO
 def test_demo_script_lineage_and_cli(lw_home, capsys):
-    from linewatch import cli
+    from inspectai import cli
 
     code = cli.main(["lineage", "run", "-q", "-a", "*search_tool", EXAMPLE, "--async"])
     assert code == 0
@@ -190,7 +190,7 @@ def test_demo_script_lineage_and_cli(lw_home, capsys):
 
 
 def test_startup_hook_records_lineage(lw_home, tmp_path):
-    from linewatch import hook
+    from inspectai import hook
 
     lineage.save_agent_config(["*Agent.run"])
     sitedir = tmp_path / "fake_site"
@@ -202,7 +202,7 @@ def test_startup_hook_records_lineage(lw_home, tmp_path):
         f"sys.argv = [{EXAMPLE!r}]\n"
         f"runpy.run_path({EXAMPLE!r}, run_name='__main__')\n"
     )
-    env = dict(os.environ, LINEWATCH_HOME=str(lw_home))
+    env = dict(os.environ, INSPECTAI_HOME=str(lw_home))
     proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=60)
     assert proc.returncode == 0, proc.stderr
     runs = list_runs()

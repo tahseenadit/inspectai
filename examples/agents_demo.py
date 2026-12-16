@@ -3,9 +3,9 @@
 No LLM or network is used: the "model" is a fake that sleeps and builds text,
 so you can try call tracking anywhere.
 
-    linewatch lineage run examples/agents_demo.py
-    linewatch lineage run examples/agents_demo.py --async      # researchers run in parallel
-    linewatch lineage run -a "*search_tool" examples/agents_demo.py   # also track the tool
+    inspectai lineage run examples/agents_demo.py
+    inspectai lineage run examples/agents_demo.py --async      # researchers run in parallel
+    inspectai lineage run -a "*search_tool" examples/agents_demo.py   # also track the tool
 """
 
 import asyncio

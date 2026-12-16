@@ -1,15 +1,15 @@
 """Record which agent calls which, with what data, and show it as a tree.
 
 An "agent call" is a call to any Python function or method you choose, either
-by pattern (``linewatch lineage run -a "*Agent.run" script.py``) or with the
-``@linewatch.agent`` decorator. For every call we record:
+by pattern (``inspectai lineage run -a "*Agent.run" script.py``) or with the
+``@inspectai.agent`` decorator. For every call we record:
 
 * who called it (the enclosing agent call, tracked with a context variable so
   it stays right across ``asyncio`` tasks, threads and thread pools),
 * its arguments and return value (or exception), shortened with ``reprlib``,
 * start time, duration, and process memory / CPU time before and after.
 
-Events are appended to ``~/.linewatch/runs/<run-id>.jsonl``, one run per process.
+Events are appended to ``~/.inspectai/runs/<run-id>.jsonl``, one run per process.
 """
 
 from __future__ import annotations
@@ -38,14 +38,14 @@ DEFAULT_PATTERNS = [
     "*Agent.step",
 ]
 
-_current: contextvars.ContextVar[Optional[int]] = contextvars.ContextVar("linewatch_agent_call", default=None)
+_current: contextvars.ContextVar[Optional[int]] = contextvars.ContextVar("inspectai_agent_call", default=None)
 # Set while handling a traced request (see webtrace.py): the trace id, and the
 # call in another process that sent the request ("<run id>:<call id>").
-_trace: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("linewatch_trace", default=None)
-_remote_parent: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("linewatch_remote_parent", default=None)
+_trace: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("inspectai_trace", default=None)
+_remote_parent: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("inspectai_remote_parent", default=None)
 # The lineage record carried inside the request (carry.Payload), and our current entry in it.
-_payload: contextvars.ContextVar[Any] = contextvars.ContextVar("linewatch_payload", default=None)
-_payload_parent: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("linewatch_payload_parent", default=None)
+_payload: contextvars.ContextVar[Any] = contextvars.ContextVar("inspectai_payload", default=None)
+_payload_parent: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("inspectai_payload_parent", default=None)
 _recorder: Optional["Recorder"] = None
 _decorated_codes: set = set()
 
@@ -110,7 +110,7 @@ class Recorder:
         self.patterns = list(patterns)
         self.files = files  # False: only fill the in-request lineage record, write no run files
         # only_traced: record only calls made while handling a traced request.
-        # trace_all: give every incoming web request a trace, not just those sent by linewatch.
+        # trace_all: give every incoming web request a trace, not just those sent by inspectai.
         self.only_traced = only_traced
         self.trace_all = trace_all
         self.web = web
@@ -356,7 +356,7 @@ class Recorder:
         tool_id = None
         for candidate in (4, 3, 5, mon.PROFILER_ID):
             try:
-                mon.use_tool_id(candidate, "linewatch-lineage")
+                mon.use_tool_id(candidate, "inspectai-lineage")
                 tool_id = candidate
                 break
             except ValueError:
@@ -403,7 +403,7 @@ class Recorder:
         return True
 
     def _start_profile(self) -> None:
-        """Python 3.10/3.11 fallback. Tracks plain functions; async ones need @linewatch.agent."""
+        """Python 3.10/3.11 fallback. Tracks plain functions; async ones need @inspectai.agent."""
 
         def profiler(frame, event, arg):
             if event == "call":
@@ -434,11 +434,11 @@ class Recorder:
         original_inner = getattr(threading.Thread, inner_name)
 
         def start(thread_self, *a, **kw):
-            thread_self._linewatch_ctx = contextvars.copy_context()
+            thread_self._inspectai_ctx = contextvars.copy_context()
             return original_start(thread_self, *a, **kw)
 
         def inner(thread_self, *a, **kw):
-            ctx = getattr(thread_self, "_linewatch_ctx", None)
+            ctx = getattr(thread_self, "_inspectai_ctx", None)
             if ctx is None:
                 return original_inner(thread_self, *a, **kw)
             return ctx.run(original_inner, thread_self, *a, **kw)
@@ -491,7 +491,7 @@ def _qualname(code: Any, frame: Any) -> str:
 
 
 def service_name() -> str:
-    name = os.environ.get("LINEWATCH_SERVICE")
+    name = os.environ.get("INSPECTAI_SERVICE")
     if name:
         return name
     import socket
@@ -558,10 +558,10 @@ def active() -> Optional[Recorder]:
 def agent(name: Optional[str] = None) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Mark a function or method as an agent call. Costs nothing unless recording is on.
 
-        @linewatch.agent()
+        @inspectai.agent()
         def run(self, task): ...
 
-        @linewatch.agent("planner")
+        @inspectai.agent("planner")
         async def plan(goal): ...
     """
 
@@ -944,11 +944,11 @@ def timeline_lines(run: Any) -> List[str]:
 # hook support
 
 
-ENV_CONFIG = "LINEWATCH_LINEAGE"
+ENV_CONFIG = "INSPECTAI_LINEAGE"
 
 
 def load_agent_config() -> Optional[Dict[str, Any]]:
-    """Settings for the start-up hook: from $LINEWATCH_LINEAGE (lineage serve) or agents.json (lineage watch)."""
+    """Settings for the start-up hook: from $INSPECTAI_LINEAGE (lineage serve) or agents.json (lineage watch)."""
     env = os.environ.get(ENV_CONFIG)
     if env:
         try:
@@ -980,7 +980,7 @@ def clear_agent_config() -> bool:
 
 
 def start_from_config() -> Optional[Recorder]:
-    """Called by the start-up hook when ``linewatch lineage watch`` is on."""
+    """Called by the start-up hook when ``inspectai lineage watch`` is on."""
     config = load_agent_config()
     if not config or _recorder is not None:
         return None

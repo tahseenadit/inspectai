@@ -11,8 +11,8 @@ import time
 
 import pytest
 
-from linewatch import lineage, webtrace
-from linewatch.lineage import Recorder, Trace, list_runs
+from inspectai import lineage, webtrace
+from inspectai.lineage import Recorder, Trace, list_runs
 
 EXAMPLES = os.path.join(os.path.dirname(__file__), "..", "examples")
 
@@ -45,7 +45,7 @@ def test_wsgi_middleware_traces_only_marked_requests(recorder):
     environ = {"REQUEST_METHOD": "POST", "PATH_INFO": "/go", "QUERY_STRING": ""}
     app(dict(environ), lambda s, h: None)  # no trace header: nothing recorded
     assert not os.path.exists(recorder.path)
-    app({**environ, "HTTP_X_LINEWATCH_TRACE": "t1", "HTTP_X_LINEWATCH_PARENT": "client:1"}, lambda s, h: None)
+    app({**environ, "HTTP_X_INSPECTAI_TRACE": "t1", "HTTP_X_INSPECTAI_PARENT": "client:1"}, lambda s, h: None)
     trace = Trace("t1")
     assert shape(trace.roots) == [("request", [("EchoAgent", [])])]
     req = trace.roots[0]
@@ -61,7 +61,7 @@ def test_asgi_middleware(recorder):
         await send({"type": "http.response.body", "body": b"ok"})
 
     scope = {"type": "http", "method": "GET", "path": "/a", "query_string": b"q=1",
-             "headers": [(b"x-linewatch-trace", b"t2")]}
+             "headers": [(b"x-inspectai-trace", b"t2")]}
 
     async def receive():
         return {"type": "http.request"}
@@ -147,14 +147,14 @@ def wait_for_port(port, proc, timeout=20):
 
 
 def serve(args, lw_home, cwd):
-    env = dict(os.environ, LINEWATCH_HOME=str(lw_home))
-    return subprocess.Popen([sys.executable, "-m", "linewatch", "lineage", "serve", *args], cwd=cwd, env=env,
+    env = dict(os.environ, INSPECTAI_HOME=str(lw_home))
+    return subprocess.Popen([sys.executable, "-m", "inspectai", "lineage", "serve", *args], cwd=cwd, env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
 
 def request(lw_home, *args):
-    env = dict(os.environ, LINEWATCH_HOME=str(lw_home))
-    return subprocess.run([sys.executable, "-m", "linewatch", "lineage", "request", "--wait", "0.5", *args],
+    env = dict(os.environ, INSPECTAI_HOME=str(lw_home))
+    return subprocess.run([sys.executable, "-m", "inspectai", "lineage", "request", "--wait", "0.5", *args],
                           env=env, capture_output=True, text=True, timeout=60)
 
 
@@ -223,10 +223,10 @@ def test_lineage_travels_between_machines_without_shared_files(tmp_path):
         assert not runs.exists() or not any(runs.iterdir())
 
 
-def test_service_without_linewatch_returns_lineage_in_body(lw_home):
+def test_service_without_inspectai_returns_lineage_in_body(lw_home):
     port = free_port()
     proc = subprocess.Popen([sys.executable, os.path.join(EXAMPLES, "foreign_agent.py"), str(port)],
-                            env=dict(os.environ, LINEWATCH_DISABLE="1"))
+                            env=dict(os.environ, INSPECTAI_DISABLE="1"))
     try:
         wait_for_port(port, proc)
         result = request(lw_home, f"http://127.0.0.1:{port}/review", "--carry", "body", "--instruct", "note",
@@ -275,7 +275,7 @@ def test_request_to_system_without_recording_says_so(lw_home, tmp_path):
     port = free_port()
     proc = subprocess.Popen([sys.executable, "-m", "http.server", str(port)], cwd=tmp_path,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                            env=dict(os.environ, LINEWATCH_DISABLE="1"))
+                            env=dict(os.environ, INSPECTAI_DISABLE="1"))
     try:
         wait_for_port(port, proc)
         result = request(lw_home, f"http://127.0.0.1:{port}/")

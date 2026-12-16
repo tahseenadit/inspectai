@@ -8,11 +8,11 @@ import pytest
 @pytest.fixture(autouse=True)
 def lw_home(tmp_path, monkeypatch):
     home = tmp_path / "lwhome"
-    monkeypatch.setenv("LINEWATCH_HOME", str(home))
-    monkeypatch.setenv("LINEWATCH_NO_WINDOW", "1")
+    monkeypatch.setenv("INSPECTAI_HOME", str(home))
+    monkeypatch.setenv("INSPECTAI_NO_WINDOW", "1")
     # Never touch the real site-packages from tests.
     hookdir = tmp_path / "site"
-    monkeypatch.setattr("linewatch.hook.candidate_dirs", lambda: [str(hookdir)])
+    monkeypatch.setattr("inspectai.hook.candidate_dirs", lambda: [str(hookdir)])
     return home
 
 
