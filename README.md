@@ -33,7 +33,7 @@ On Python 3.12+ the tracer uses `sys.monitoring`: line events are switched on on
 | `inspectai run [-l FROM TO] script.py [args]` | Run a script with watching on, without the start-up hook. Useful when site-packages is read-only. |
 | `inspectai hook install/uninstall/status` | Manage the start-up hook by hand. |
 | `inspectai lineage run/show/list/watch/unwatch` | Record and show agent call lineage (see below). |
-| `inspectai model PATH` | Inspect a model file in one command: storage, architecture, weight statistics and decode speed (see below). |
+| `inspectai model PATH` | Inspect a model file in one command: storage, architecture, weights and decoding speed of its own format (see below). |
 | `inspectai doctor` | Show what works on this machine: tracing backend, hook, GPU, terminal. |
 
 Environment variables: `INSPECTAI_HOME` (data directory), `INSPECTAI_DISABLE=1` (turn the hook off for one run), `INSPECTAI_NO_WINDOW=1` (never open windows), `INSPECTAI_INTERVAL` (seconds between samples, default `0.1`), `INSPECTAI_TERMINAL` (terminal program to use on Linux).
@@ -256,40 +256,40 @@ Line watching works on any of these scripts too. For example, `inspectai watch 5
 
 ## Model inspection
 
-One command prints a structured report for a local model file:
+One command prints a structured report for a local model file. Everything in it comes from the model itself: its own storage format, its own decoder, its own layers.
 
 ```bash
 inspectai model ./gpt2/model.safetensors        # or a .gguf, .onnx, .pt/.pth/.bin, .npy/.npz file, or a model folder
-inspectai model ./gpt2 --json > report.json      # every number as JSON
-inspectai model ./gpt2 --codec my_codec.py       # also benchmark your own weight codec
+inspectai model ./llama-q4_k_m.gguf --json       # every number as JSON
+inspectai model ./model --codec my_codec.py      # optional: also time your own codec on the model's weights
 ```
 
 ![inspectai model report](docs/model-report.svg)
 
-The report has six panels:
-
 | Panel | What it shows |
 | --- | --- |
-| **Model** | Path, format, architecture name, parameter count, tensor count, number of layers, size on disk and bits per parameter. |
-| **Machine** | Platform string (e.g. `macOS-15.7.4-arm64-arm-64bit`), processor, cores, RAM, GPU, Python and NumPy versions. |
-| **Storage** | Bytes per storage type (F16, BF16, Q8_0, Q4_K ...), header overhead, the size of the same model at FP32/FP16/INT8/INT4, and projected compressed INT8 sizes (entropy bound, Huffman, INT4/INT8 bitmap). |
-| **Architecture** | Settings from `config.json` or the GGUF metadata (ONNX: producer, opset, operator counts), where the parameters are (embedding, attention, MLP, norm, head), a per-layer table with each layer's share, the largest tensors with their shapes, and the most common shapes. |
-| **Weights** | The weights as INT8 codes: zero fraction, spread, an INT8 histogram, entropy in bits per weight, an exact Huffman projection (bits per weight, saving, max code length limited to 15 bits, codebook symbols and bytes, lookup table bytes), and an exact INT4/INT8 bitmap projection (fraction of weights that fit in signed INT4, predicted bits per weight and saving). |
-| **Decoding speed** | For each decoder: bits per weight, saving against INT8, decoder metadata bytes, median decode time, million weights per second, the projected time to decode **all** the model's weights, whether the decode is exact, and whether throughput scales linearly. |
+| **Model** | Path, format, architecture, number of weights, tensors and layers, size on disk and bits per weight. |
+| **Machine** | Platform (e.g. `macOS-15.7.4-arm64-arm-64bit`), processor, cores, RAM, GPU, Python and NumPy versions. |
+| **Storage** | One row per storage type the model uses (F16, BF16, FP8, Q8_0, Q4_K, IQ2_XS ...): how it is encoded, weights, bytes, bits per weight, code bits per weight and decoder metadata bytes (block scales, mins, zero points). Also: quantization tensors (GPTQ/AWQ scales, qzeros, g_idx ...), the `quantization_config`, codebooks where the format has one, total decoder metadata, header bytes, and the saving against FP32 and FP16. |
+| **Architecture** | Settings from `config.json` or the GGUF metadata (ONNX: producer, opset, operator counts), where the parameters are (embedding, attention, MLP, norm, head), a per-layer table, the largest tensors with their shapes, and the most common shapes. |
+| **Weights** | The weights after the model's own decoder: range, mean and standard deviation, zeros, outliers beyond 6σ, distinct values, and a value histogram. |
+| **Decoding speed** | For each storage type: the decoder used, million weights decoded per second, the time to decode all weights of that type, and whether throughput scales linearly. Then the total weights decoding time for the whole model. |
+
+Sections only appear when the model has something for them. A model without quantization shows no code bits or decoder metadata. A format without a codebook shows no codebook.
 
 ### How the numbers are made
 
-- **Reading.** Safetensors, GGUF and `.npy/.npz` files are read with NumPy only, memory-mapped, so a big model is not loaded into memory. ONNX needs `pip install onnx`; PyTorch checkpoints need `torch` (converting to safetensors first is the light option). GGUF values are decoded for F32, F16, BF16, I8 and Q8_0; for other quantized types (Q4_K, IQ2 ...) the layout, shapes and storage are exact but the weight panels are skipped for those tensors.
-- **INT8 codes.** Weights already stored as int8 (Q8_0, I8) are used as stored. Float weights are quantized per tensor with a symmetric scale (`max|w| / 127`). The histogram uses 20,000,000 weights sampled evenly from every tensor (`--sample N` to change, `--full` to read all of them).
-- **Decode benchmark.** The first 1,000,000 weights of the checkpoint in file order (`--bench-weights N`), so the ordering is real, not synthetic. Each decoder encodes them once, then decodes them `--repeat` times (default 7) and the median is reported. Built-in decoders: a raw copy (the baseline), the INT4/INT8 bitmap codec (one bitmap bit per weight, packed INT4 stream, raw INT8 stream, 12-byte header), zlib, lzma, bz2, and zstd when `zstandard` is installed. All run on one CPU thread.
-- **Linear scaling.** Each decoder is also timed on N/8, N/4, N/2 and N weights. Throughput is called linear when the throughput at N stays within 15% of the throughput at N/8. The panel also shows the fitted fixed cost and nanoseconds per weight.
-- **Huffman.** The Huffman figures are exact sizes from the histogram (codes limited to 15 bits, canonical codebook of 256 length bytes, 12-bit lookup table). Huffman decode speed is not measured, because a pure-Python Huffman decoder would only measure Python. Plug in your own decoder to time it.
+- **Reading.** Safetensors, GGUF and `.npy/.npz` files are read with NumPy only, memory-mapped, so a big model is not loaded into memory. ONNX needs `pip install onnx`. PyTorch checkpoints need `torch` (converting to safetensors first is the light option).
+- **Decoders.** Each storage type is decoded the way its format defines: FP16/BF16/FP8 to FP32, and GGUF blocks dequantized with their scales. Q8_0 and Q4_0 are decoded by inspectai (checked against the reference). The other GGUF types (K-quants, IQ types) are decoded with the `gguf` package (`pip install gguf`). Packed GPTQ/AWQ weights are counted and their metadata measured, but not decoded.
+- **Decode benchmark.** For each storage type, the first 1,000,000 weights in file order (`--bench-weights N`), as stored, are loaded into memory and decoded to FP32 `--repeat` times (default 7). The median is shown. One CPU thread, NumPy. The total decoding time is projected from those speeds; `--full` decodes every weight once and reports the measured total as well.
+- **Linear scaling.** Each decoder is also timed on N/8, N/4, N/2 and N weights (best of 7 runs per size). Throughput is called linear when the throughput at N stays within 15% of the throughput at N/8.
+- **Weights.** 20,000,000 weights are sampled evenly from every tensor (`--sample N`), or all of them with `--full`.
 
-This measures how fast weights can be **decoded**, not how fast the model generates tokens.
+This measures how fast stored weights become FP32 values, not how fast the model generates tokens.
 
-### Benchmark your own codec
+### Time your own codec (optional)
 
-Write a Python file with an `encode` and a `decode` function and pass it with `--codec` (repeat the flag for several codecs):
+If you are building your own weight encoder, write a Python file with `encode` and `decode` and pass it with `--codec` (repeatable). It gets the model's first N weights of its main storage type: int8 codes if the model stores int8 codes (Q8_0, I8), otherwise the decoded FP32 values.
 
 ```python
 # my_codec.py
@@ -297,17 +297,17 @@ import numpy as np
 
 name = "my codec"                      # optional
 
-def encode(q: np.ndarray) -> bytes:   # q is a 1-D int8 array
+def encode(x: np.ndarray) -> bytes:
     ...
 
-def decode(data: bytes, n: int) -> np.ndarray:  # must give back the same int8 array
+def decode(data: bytes, n: int) -> np.ndarray:  # must give back exactly x
     ...
 
 def metadata_bytes(data: bytes) -> int:          # optional: codebook, tables, headers
     ...
 ```
 
-Your codec shows up as a row in the **Decoding speed** panel, with the exactness check and the scaling test. [`examples/models/my_codec.py`](examples/models/my_codec.py) is a working example (delta coding + zlib).
+It appears in a separate **Your codecs** panel: bits per weight, saving against the model's own storage, metadata bytes, decode speed, time for all weights, exactness and linear scaling. [`examples/models/my_codec.py`](examples/models/my_codec.py) is a working example.
 
 ### Options
 
@@ -315,11 +315,11 @@ Your codec shows up as a row in the **Decoding speed** panel, with the exactness
 | --- | --- | --- |
 | `--json` | | Print the whole report as JSON instead of the panels. |
 | `--save FILE` | | Also write the JSON report to a file. |
-| `--sample N` | 20,000,000 | Weights sampled for the histogram and projections. |
-| `--full` | | Read every weight. |
-| `--bench-weights N` | 1,000,000 | Weights decoded in the speed test. |
-| `--repeat R` | 7 | Decode runs per codec; the median is shown. |
-| `--codec FILE.py` | | Add your own codec (repeatable). |
+| `--sample N` | 20,000,000 | Weights sampled for the Weights panel. |
+| `--full` | | Read and decode every weight; also reports the measured total decoding time. |
+| `--bench-weights N` | 1,000,000 | Weights per storage type in the speed test. |
+| `--repeat R` | 7 | Decode runs; the median is shown. |
+| `--codec FILE.py` | | Also time your own codec (repeatable). |
 | `--no-bench` | | Skip the speed test. |
 | `--top N` | 15 | Number of largest tensors to list. |
 | `--max-layers N` | 40 | Layers shown before the per-layer table is folded. |

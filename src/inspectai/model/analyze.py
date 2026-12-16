@@ -12,7 +12,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import numpy as np
 
 from . import codecs as C
-from .formats import Model, Tensor
+from .formats import GGML_BUILTIN_CODEBOOKS, GGML_CODE_BITS, GGML_DESCRIPTIONS, Model, Tensor
 
 Progress = Optional[Callable[[str], None]]
 
@@ -111,7 +111,7 @@ def _human_arch(meta: Dict[str, Any], fmt: str) -> Dict[str, Any]:
 
 
 def architecture(model: Model, top: int = 15) -> Dict[str, Any]:
-    tensors = model.tensors
+    tensors = [t for t in model.tensors if t.role == "weights"]
     total = sum(t.params for t in tensors) or 1
     # The repeated block is the prefix whose numbered children hold the most parameters.
     by_prefix: Dict[str, int] = defaultdict(int)
@@ -179,145 +179,140 @@ def architecture(model: Model, top: int = 15) -> Dict[str, Any]:
 
 # ----------------------------------------------------------------------- storage
 
+_FLOAT_BITS = {"F64": 64, "F32": 32, "F16": 16, "BF16": 16, "FLOAT": 32, "FLOAT16": 16, "BFLOAT16": 16,
+               "DOUBLE": 64, "float32": 32, "float16": 16, "bfloat16": 16, "float64": 64,
+               "F8_E4M3": 8, "F8_E5M2": 8, "FLOAT8E4M3FN": 8, "FLOAT8E5M2": 8}
+_DESCRIPTIONS = {
+    "F32": "32-bit float", "F16": "16-bit float (IEEE half)", "BF16": "bfloat16 (8-bit exponent, 7-bit mantissa)",
+    "F8_E4M3": "8-bit float, 4-bit exponent, 3-bit mantissa", "F8_E5M2": "8-bit float, 5-bit exponent, 2-bit mantissa",
+    "I8": "8-bit integers", "I32": "32-bit integers", "FLOAT": "32-bit float", "FLOAT16": "16-bit float",
+    "INT8": "8-bit integers", "UINT8": "8-bit unsigned integers",
+}
+
+
+def _storage_type_row(dtype: str, ts: List[Tensor]) -> Dict[str, Any]:
+    params = sum(t.params for t in ts)
+    nbytes = sum(t.nbytes for t in ts)
+    row: Dict[str, Any] = {
+        "description": GGML_DESCRIPTIONS.get(dtype) or _DESCRIPTIONS.get(dtype, ""),
+        "tensors": len(ts),
+        "weights": params,
+        "bytes": nbytes,
+        "bits_per_weight": nbytes * 8 / params if params else 0.0,
+    }
+    code_bits = GGML_CODE_BITS.get(dtype)
+    if code_bits is not None:
+        code_bytes = params * code_bits // 8
+        row["code_bits_per_weight"] = code_bits
+        row["decoder_metadata_bytes"] = nbytes - code_bytes
+        row["decoder_metadata_bits_per_weight"] = (nbytes - code_bytes) * 8 / params if params else 0.0
+    elif dtype in _FLOAT_BITS or ts[0].block == 1:
+        row["decoder_metadata_bytes"] = 0
+    if dtype in GGML_BUILTIN_CODEBOOKS:
+        entries, size = GGML_BUILTIN_CODEBOOKS[dtype]
+        row["codebook"] = {"entries": entries, "bytes": entries * size,
+                           "where": "built into the decoder, not stored in the file"}
+    if not ts[0].decode:
+        row["not_decoded"] = ts[0].not_decoded_reason
+    return row
+
 
 def storage(model: Model) -> Dict[str, Any]:
     files = [{"file": os.path.relpath(f, model.path) if os.path.isdir(model.path) else os.path.basename(f),
               "bytes": os.path.getsize(f)} for f in model.files]
     file_bytes = sum(f["bytes"] for f in files)
-    tensor_bytes = sum(t.nbytes for t in model.tensors)
-    params = sum(t.params for t in model.tensors)
-    by_dtype: Dict[str, Dict[str, int]] = defaultdict(lambda: {"tensors": 0, "params": 0, "bytes": 0})
-    for t in model.tensors:
-        d = by_dtype[t.dtype]
-        d["tensors"] += 1
-        d["params"] += t.params
-        d["bytes"] += t.nbytes
-    return {
+    weights = [t for t in model.tensors if t.role == "weights"]
+    meta_t = [t for t in model.tensors if t.role != "weights"]
+    params = sum(t.params for t in weights)
+    groups: Dict[str, List[Tensor]] = defaultdict(list)
+    for t in weights:
+        groups[t.dtype].append(t)
+    by_type = {k: _storage_type_row(k, v)
+               for k, v in sorted(groups.items(), key=lambda kv: -sum(t.nbytes for t in kv[1]))}
+    weight_bytes = sum(t.nbytes for t in weights)
+    meta_bytes = sum(t.nbytes for t in meta_t)
+    in_block_meta = sum(r.get("decoder_metadata_bytes", 0) for r in by_type.values())
+    out: Dict[str, Any] = {
         "files": files,
         "file_bytes": file_bytes,
-        "tensor_bytes": tensor_bytes,
-        "header_and_other_bytes": max(0, file_bytes - tensor_bytes),
-        "bits_per_param_on_disk": file_bytes * 8 / params if params else 0.0,
-        "by_dtype": dict(sorted(by_dtype.items(), key=lambda kv: -kv[1]["bytes"])),
-        "size_at": {
-            "fp32": params * 4, "fp16/bf16": params * 2, "int8": params, "int4": (params + 1) // 2,
-        },
+        "weight_bytes": weight_bytes,
+        "header_and_other_bytes": max(0, file_bytes - weight_bytes - meta_bytes),
+        "bits_per_weight": (weight_bytes + meta_bytes) * 8 / params if params else 0.0,
+        "by_storage_type": by_type,
+        "decoder_metadata_bytes": in_block_meta + meta_bytes,
+        "saving_pct_vs_fp32": 100.0 * (1 - (weight_bytes + meta_bytes) / (params * 4)) if params else 0.0,
+        "saving_pct_vs_fp16": 100.0 * (1 - (weight_bytes + meta_bytes) / (params * 2)) if params else 0.0,
     }
+    if meta_t:
+        out["quant_metadata_tensors"] = {"tensors": len(meta_t), "bytes": meta_bytes,
+                                         "examples": [t.name for t in meta_t[:4]]}
+    qc = (model.metadata.get("config") or {}).get("quantization_config")
+    if qc:
+        out["quantization_config"] = qc
+    return out
 
 
 # ----------------------------------------------------------------------- weights
 
 
-def _to_int8(values: np.ndarray, scale: Optional[float] = None) -> Tuple[np.ndarray, float]:
-    if values.dtype == np.int8:
-        return np.asarray(values), 1.0
-    v = np.asarray(values, dtype=np.float32)
-    if scale is None:
-        m = float(np.max(np.abs(v))) if v.size else 0.0
-        scale = m / 127.0 if m > 0 else 1.0
-    q = np.clip(np.rint(v / scale), -127, 127).astype(np.int8)
-    return q, scale
-
-
-def _codes(t: Tensor) -> Optional[Tuple[np.ndarray, bool]]:
-    """Int8 codes for a whole tensor; True when stored as int8 already."""
-    if t.int8_loader is not None:
-        return np.asarray(t.int8_loader()).reshape(-1), True
-    if t.loader is None:
-        return None
-    return _to_int8(np.asarray(t.loader()).reshape(-1))[0], False
-
-
 def _decodable(model: Model) -> List[Tensor]:
-    return [t for t in model.tensors if (t.loader or t.int8_loader) and t.params > 0
-            and not t.dtype.upper().startswith(("I64", "INT64", "BOOL", "U"))]
+    return [t for t in model.tensors if t.role == "weights" and t.decode is not None
+            and t.read_raw is not None and t.params > 0]
 
 
-def collect_sample(model: Model, sample: int, full: bool, progress: Progress = None
-                   ) -> Tuple[np.ndarray, Dict[str, Any]]:
-    """INT8 codes spread over every decodable tensor (or all of them with full)."""
+def _sample_tensor(t: Tensor, want: int, chunk: int = 4096) -> np.ndarray:
+    raw = t.read_raw(None)
+    units = max(1, chunk // t.block)  # blocks (or elements) per chunk
+    rows = raw.size // t.raw_per_block
+    n_chunks = max(1, min(want // chunk + 1, rows // units or 1))
+    starts = np.linspace(0, max(0, rows - units), n_chunks).astype(np.int64)
+    pieces = [np.asarray(raw[s * t.raw_per_block:(s + units) * t.raw_per_block]) for s in starts]
+    return np.asarray(t.decode(np.concatenate(pieces))).reshape(-1)[:want]
+
+
+def weight_values(model: Model, sample: int, full: bool, progress: Progress = None
+                  ) -> Tuple[np.ndarray, Dict[str, Any]]:
+    """Decoded values (the model's own decoder), sampled evenly from every decodable tensor."""
     tensors = _decodable(model)
     total = sum(t.params for t in tensors)
-    info: Dict[str, Any] = {"decodable_params": total,
-                            "skipped_tensors": len(model.tensors) - len(tensors)}
+    all_weights = sum(t.params for t in model.tensors if t.role == "weights")
+    info: Dict[str, Any] = {"decodable_weights": total, "not_decoded_weights": all_weights - total}
     if not tensors:
-        return np.zeros(0, np.int8), info
+        return np.zeros(0, np.float32), info
+    whole = full or total <= sample
     parts = []
-    native = 0
     t0 = time.perf_counter()
     for i, t in enumerate(tensors):
         if progress and i % 25 == 0:
-            progress(f"reading weights {i + 1}/{len(tensors)}")
-        if full or total <= sample:
-            got = _codes(t)
-            if got is None:
-                continue
-            q, is_native = got
+            progress(f"decoding weights {i + 1}/{len(tensors)}")
+        if whole:
+            parts.append(np.asarray(t.values(), dtype=np.float32))
         else:
-            want = max(1, int(round(sample * t.params / total)))
-            if t.int8_loader is not None:
-                src, is_native = t.int8_loader(), True
-            else:
-                src, is_native = t.loader(), False
-            src = np.asarray(src).reshape(-1) if not isinstance(src, np.memmap) else src.reshape(-1)
-            chunk = 4096
-            n_chunks = max(1, min(want // chunk + 1, src.size // chunk or 1))
-            starts = np.linspace(0, max(0, src.size - chunk), n_chunks).astype(np.int64)
-            picked = np.concatenate([np.asarray(src[s:s + chunk]) for s in starts])[:max(want, 1)]
-            q = picked if is_native else _to_int8(picked)[0]
-        native += q.size if is_native else 0
-        parts.append(np.asarray(q, dtype=np.int8))
-    codes = np.concatenate(parts) if parts else np.zeros(0, np.int8)
-    info.update({
-        "sampled_weights": int(codes.size),
-        "full": bool(full or total <= sample),
-        "native_int8_weights": native,
-        "read_seconds": time.perf_counter() - t0,
-        "quantization": ("stored int8 codes used as they are" if native == codes.size else
-                         "symmetric per-tensor int8 (scale = max|w| / 127)" +
-                         ("" if full or total <= sample else ", scale estimated from the sample")),
-    })
-    return codes, info
+            parts.append(_sample_tensor(t, max(1, int(round(sample * t.params / total)))).astype(np.float32))
+    vals = np.concatenate(parts)
+    info.update({"weights": int(vals.size), "all": whole, "seconds": time.perf_counter() - t0})
+    return vals, info
 
 
-def bench_stream(model: Model, n: int) -> np.ndarray:
-    """The first n weights in checkpoint order, as int8 codes (real ordering, not a sample)."""
-    parts, have = [], 0
-    for t in _decodable(model):
-        if have >= n:
-            break
-        if t.int8_loader is not None:
-            q = np.asarray(t.int8_loader()).reshape(-1)[: n - have]
-        else:
-            src = t.loader()
-            whole = np.asarray(src).reshape(-1)
-            _, scale = _to_int8(whole[: min(whole.size, 4_000_000)])
-            q = _to_int8(whole[: n - have], scale)[0]
-        parts.append(np.asarray(q, dtype=np.int8))
-        have += q.size
-    return np.concatenate(parts) if parts else np.zeros(0, np.int8)
-
-
-def weight_stats(codes: np.ndarray) -> Dict[str, Any]:
-    if codes.size == 0:
+def value_stats(v: np.ndarray) -> Dict[str, Any]:
+    v = v[np.isfinite(v)]
+    if v.size == 0:
         return {}
-    hist = C.histogram_int8(codes)
-    total = int(hist.sum())
-    vals = np.arange(-128, 128)
-    mean = float((hist * vals).sum() / total)
-    std = float(np.sqrt((hist * (vals - mean) ** 2).sum() / total))
-    h = C.entropy_bits(hist)
+    mean = float(v.mean(dtype=np.float64))
+    std = float(v.std(dtype=np.float64))
+    edges = [-np.inf, -6, -4, -3, -2, -1.5, -1, -0.5, 0, 0.5, 1, 1.5, 2, 3, 4, 6, np.inf]
+    z = (v - mean) / std if std > 0 else np.zeros_like(v)
+    counts, _ = np.histogram(z, bins=edges)
+    labels = ["< -6σ", "-6..-4σ", "-4..-3σ", "-3..-2σ", "-2..-1.5σ", "-1.5..-1σ", "-1..-0.5σ", "-0.5..0σ",
+              "0..0.5σ", "0.5..1σ", "1..1.5σ", "1.5..2σ", "2..3σ", "3..4σ", "4..6σ", "> 6σ"]
     return {
-        "weights": total,
-        "histogram": {str(v): int(c) for v, c in zip(vals, hist) if c},
-        "zero_fraction": float(hist[128] / total),
-        "mean_code": mean,
-        "std_code": std,
-        "unique_values": int((hist > 0).sum()),
-        "entropy_bits_per_weight": h,
-        "entropy_saving_pct_vs_int8": 100.0 * (1 - h / 8),
-        "huffman": C.huffman_projection(hist),
-        "bitmap_int4_int8": C.bitmap_projection(hist),
+        "weights": int(v.size),
+        "min": float(v.min()), "max": float(v.max()), "mean": mean, "std": std,
+        "abs_max": float(np.abs(v).max()),
+        "zero_fraction": float(np.count_nonzero(v == 0) / v.size),
+        "outlier_fraction_6sigma": float(np.count_nonzero(np.abs(z) > 6) / v.size),
+        "distinct_values": int(np.unique(v[: 2_000_000]).size),
+        "histogram_sigma": dict(zip(labels, (int(c) for c in counts))),
     }
 
 
@@ -338,37 +333,74 @@ def inspect(model: Model, *, sample: int = 20_000_000, full: bool = False, bench
     report["architecture"] = architecture(model, top)
     params = report["architecture"]["total_params"]
 
-    codes, sample_info = collect_sample(model, sample, full, progress)
-    stats = weight_stats(codes)
-    stats["source"] = sample_info
+    vals, info = weight_values(model, sample, full, progress)
+    stats = value_stats(vals)
+    if stats:
+        stats["source"] = info
+    del vals
     report["weights"] = stats
 
-    if stats:
-        hp, bp = stats["huffman"], stats["bitmap_int4_int8"]
-        report["storage"]["projected"] = {
-            "int8_bytes": params,
-            "entropy_bound_bytes": int(params * stats["entropy_bits_per_weight"] / 8),
-            "huffman_bytes": int(params * hp["bits_per_weight"] / 8) + hp["codebook_bytes"],
-            "bitmap_int4_int8_bytes": int(params * bp["predicted_bits_per_weight"] / 8),
-        }
-
-    if bench and stats:
-        if progress:
-            progress("benchmarking decoders")
-        stream = bench_stream(model, bench_weights)
-        cs: List[C.Codec] = C.builtin_codecs()
-        for f in codec_files or []:
-            cs.append(C.load_codec_file(f))
-        results = []
-        for codec in cs:
+    decodable = _decodable(model)
+    if bench and decodable:
+        groups: Dict[str, List[Tensor]] = defaultdict(list)
+        for t in decodable:
+            groups[t.dtype].append(t)
+        rows = []
+        for dtype, ts in sorted(groups.items(), key=lambda kv: -sum(t.params for t in kv[1])):
             if progress:
-                progress(f"benchmarking {codec.name}")
-            results.append(C.benchmark(codec, stream, repeat=repeat, total_weights=params))
-        report["decode"] = {
-            "weights": int(stream.size),
-            "source": "first weights of the checkpoint in file order, as int8 codes",
+                progress(f"timing the {dtype} decoder")
+            rows.append(C.bench_storage_type(dtype, ts, bench_weights, repeat,
+                                             total_weights=sum(t.params for t in ts)))
+        projected = sum(r.get("projected_decode_s_for_all", 0.0) for r in rows)
+        decoded = sum(r.get("weights_of_this_type", 0) for r in rows)
+        dec: Dict[str, Any] = {
+            "source": "first weights of each storage type in file order, as stored, decoded to float32",
             "repeat": repeat,
-            "codecs": results,
+            "by_storage_type": rows,
+            "projected_total_decode_s": projected,
+            "projected_million_weights_per_second": decoded / projected / 1e6 if projected else 0.0,
+            "weights_covered": decoded,
+        }
+        if full:
+            if progress:
+                progress("decoding every weight")
+            measured = [C.full_decode(d, ts) for d, ts in groups.items()]
+            secs = sum(m["decode_s"] for m in measured)
+            dec["measured_total"] = {"by_storage_type": measured, "decode_s": secs,
+                                     "million_weights_per_second": decoded / secs / 1e6 if secs else 0.0}
+        report["decode"] = dec
+
+    if codec_files and decodable:
+        # Plug-ins get the main storage type's first weights, as the model holds them.
+        groups2: Dict[str, List[Tensor]] = defaultdict(list)
+        for t in decodable:
+            groups2[t.dtype].append(t)
+        dtype, ts = max(groups2.items(), key=lambda kv: sum(t.params for t in kv[1]))
+        n = min(bench_weights, sum(t.params for t in ts))
+        x = _plugin_input(ts, n)
+        per_weight = sum(t.nbytes for t in ts) / max(1, sum(t.params for t in ts))
+        report["plugins"] = {
+            "storage_type": dtype,
+            "input": "int8 codes as stored" if x.dtype == np.int8 else "decoded float32 values",
+            "codecs": [C.bench_plugin(C.load_codec_file(f), x, repeat, int(per_weight * x.size), params)
+                       for f in codec_files],
         }
     report["seconds"] = time.perf_counter() - t0
     return report
+
+
+def _plugin_input(tensors: List[Tensor], n: int) -> np.ndarray:
+    """The first n weights for a plug-in codec: int8 codes if the model stores them, else float32 values."""
+    parts, have = [], 0
+    for t in tensors:
+        if have >= n:
+            break
+        if t.dtype in ("I8", "INT8", "int8"):
+            parts.append(np.asarray(t.read_raw(n - have)).astype(np.int8))
+        elif t.dtype == "Q8_0":
+            raw = np.asarray(t.raw_prefix(t.read_raw(n - have), n - have)).reshape(-1, 34)
+            parts.append(raw[:, 2:].copy().view(np.int8).reshape(-1)[: n - have])
+        else:
+            parts.append(t.values(n - have).astype(np.float32))
+        have += parts[-1].size
+    return np.concatenate(parts)[:n]

@@ -7,7 +7,6 @@ import numpy as np
 import pytest
 
 from inspectai.model import open_model, inspect
-from inspectai.model import codecs as C
 from inspectai.model.analyze import category
 
 
@@ -64,7 +63,7 @@ def test_safetensors_layout(st_model):
     assert sum(t.params for t in m.tensors) == sum(a.size for a in ts.values())
     t = next(t for t in m.tensors if t.name == "h.0.mlp.c_fc.weight")
     assert t.shape == (64, 256) and t.dtype == "F16"
-    np.testing.assert_allclose(t.loader(), ts[t.name].reshape(-1), atol=1e-3)
+    np.testing.assert_allclose(t.values(), ts[t.name].reshape(-1), atol=1e-3)
     assert m.metadata["config"]["model_type"] == "gpt2"
 
 
@@ -73,7 +72,7 @@ def test_bf16_values(tmp_path):
     p = tmp_path / "x.safetensors"
     _save_safetensors(p, {"w": a}, "BF16")
     t = open_model(str(p)).tensors[0]
-    np.testing.assert_allclose(t.loader(), a.reshape(-1), rtol=1e-2)
+    np.testing.assert_allclose(t.values(), a.reshape(-1), rtol=1e-2)
 
 
 def test_report_architecture_and_weights(st_model):
@@ -85,56 +84,81 @@ def test_report_architecture_and_weights(st_model):
     assert set(a["by_category"]) == {"embedding", "attention", "mlp", "norm"}
     assert a["largest_tensors"][0]["name"] == "wte.weight"
     w = r["weights"]
-    assert w["weights"] == a["total_params"] and w["source"]["full"]
-    hp = w["huffman"]
-    assert w["entropy_bits_per_weight"] <= hp["bits_per_weight"] <= w["entropy_bits_per_weight"] + 1
-    assert hp["max_code_length"] <= 15
+    allv = np.concatenate([x.reshape(-1) for x in ts.values()]).astype(np.float16).astype(np.float32)
+    assert w["weights"] == a["total_params"] and w["source"]["all"]
+    assert w["max"] == pytest.approx(float(allv.max())) and w["min"] == pytest.approx(float(allv.min()))
+    assert sum(w["histogram_sigma"].values()) == allv.size
     s = r["storage"]
-    assert s["by_dtype"]["F16"]["params"] == a["total_params"]
-    assert 16 < s["bits_per_param_on_disk"] < 17
+    f16 = s["by_storage_type"]["F16"]
+    assert f16["weights"] == a["total_params"] and f16["bits_per_weight"] == 16.0
+    assert f16["decoder_metadata_bytes"] == 0
+    assert s["saving_pct_vs_fp32"] == pytest.approx(50.0)
     d = r["decode"]
-    assert d["weights"] == 40_000
-    names = [c["codec"] for c in d["codecs"]]
-    assert "int4/int8 bitmap" in names and "zlib -6" in names
-    for c in d["codecs"]:
-        assert c["exact"], c
-        assert c["million_weights_per_second"] > 0
-        assert c["projected_full_model_decode_s"] > 0
-    bitmap = next(c for c in d["codecs"] if c["codec"] == "int4/int8 bitmap")
-    assert bitmap["decoder_metadata_bytes"] == 12
-    assert len(bitmap["scaling"]["points"]) == 4
-    json.dumps(r)  # the whole report is JSON-ready
+    (row,) = d["by_storage_type"]
+    assert row["storage_type"] == "F16" and row["weights"] == 40_000
+    assert row["million_weights_per_second"] > 0 and row["projected_decode_s_for_all"] > 0
+    assert len(row["scaling"]["points"]) == 4
+    assert d["weights_covered"] == a["total_params"]
+    # Nothing about codecs the model does not use.
+    text = json.dumps(r).lower()
+    for word in ("huffman", "bitmap", "zlib", "entropy"):
+        assert word not in text
+
+
+def test_full_decode_measured(st_model):
+    path, _ = st_model
+    r = inspect(open_model(str(path)), bench_weights=10_000, repeat=1, full=True)
+    m = r["decode"]["measured_total"]
+    assert m["decode_s"] > 0 and m["by_storage_type"][0]["weights"] == r["architecture"]["total_params"]
 
 
 def test_sampling(st_model):
     path, _ = st_model
     r = inspect(open_model(str(path)), sample=20_000, bench=False)
     src = r["weights"]["source"]
-    assert not src["full"]
-    assert 15_000 <= src["sampled_weights"] <= 40_000
+    assert not src["all"]
+    assert 15_000 <= src["weights"] <= 40_000
     assert "decode" not in r
 
 
-@pytest.mark.parametrize("n", [0, 1, 7, 8, 9, 1001, 65_537])
-def test_bitmap_roundtrip(n):
-    rng = np.random.default_rng(n)
-    q = rng.integers(-128, 128, size=n).astype(np.int8)
-    q[: n // 2] = np.clip(q[: n // 2], -8, 7)
-    c = C.BitmapCodec()
-    data = c.encode(q)
-    assert np.array_equal(c.decode(data, n), q)
-    proj = C.bitmap_projection(C.histogram_int8(q)) if n else {}
-    if n:
-        assert proj["predicted_packed_bytes"] == len(data)
+def test_fp8_decoders():
+    from inspectai.model.formats import _f8_e4m3, _f8_e5m2
+
+    e4 = _f8_e4m3(np.array([0x00, 0x38, 0xB8, 0x7E, 0x01], dtype=np.uint8))
+    np.testing.assert_allclose(e4, [0.0, 1.0, -1.0, 448.0, 2.0 ** -9])
+    e5 = _f8_e5m2(np.array([0x3C, 0xC0, 0x7B], dtype=np.uint8))
+    np.testing.assert_allclose(e5, [1.0, -2.0, 57344.0])
 
 
-def test_huffman_limit_and_kraft():
-    hist = np.zeros(256, dtype=np.int64)
-    hist[:40] = [2 ** min(i, 40) for i in range(40)]  # very skewed: unlimited codes get long
-    lengths = C.limited_huffman_lengths(hist, 15)
-    assert max(lengths.values()) <= 15
-    assert sum(2.0 ** -l for l in lengths.values()) <= 1.0 + 1e-12
-    assert max(C.huffman_lengths(hist).values()) > 15
+def test_gptq_layout(tmp_path):
+    p = tmp_path / "m.safetensors"
+    tensors = {
+        "model.layers.0.mlp.down_proj.qweight": np.zeros((16, 64), np.int32),
+        "model.layers.0.mlp.down_proj.scales": np.ones((1, 64), np.float16),
+        "model.layers.0.mlp.down_proj.qzeros": np.zeros((1, 8), np.int32),
+        "model.layers.0.mlp.down_proj.g_idx": np.zeros(128, np.int32),
+        "model.norm.weight": np.ones(64, np.float16),
+    }
+    header, blobs, off = {}, [], 0
+    names = {np.dtype(np.int32): "I32", np.dtype(np.float16): "F16"}
+    for k, a in tensors.items():
+        b = a.tobytes()
+        header[k] = {"dtype": names[a.dtype], "shape": list(a.shape), "data_offsets": [off, off + len(b)]}
+        blobs.append(b)
+        off += len(b)
+    h = json.dumps(header).encode()
+    p.write_bytes(struct.pack("<Q", len(h)) + h + b"".join(blobs))
+    (tmp_path / "config.json").write_text(json.dumps({"quantization_config": {"quant_method": "gptq", "bits": 4,
+                                                                               "group_size": 128}}))
+    m = open_model(str(p))
+    q = next(t for t in m.tensors if t.name.endswith("qweight"))
+    assert q.params == 16 * 64 * 8 and q.decode is None
+    r = inspect(m, bench=False)
+    s = r["storage"]
+    assert s["quant_metadata_tensors"]["tensors"] == 3
+    assert s["quantization_config"]["bits"] == 4
+    assert r["architecture"]["total_params"] == 16 * 64 * 8 + 64
+    assert "packed 4-bit" in s["by_storage_type"]["I32"]["not_decoded"]
 
 
 def test_q8_0_gguf(tmp_path):
@@ -160,14 +184,32 @@ def test_q8_0_gguf(tmp_path):
     assert m.format == "gguf" and m.metadata["general.architecture"] == "llama"
     t = next(t for t in m.tensors if t.name == "blk.1.mlp.c_fc.weight")
     assert t.dtype == "Q8_0" and t.shape == (64, 256) and t.nbytes == 64 * 256 // 32 * 34
-    np.testing.assert_allclose(t.loader(), ts["h.1.mlp.c_fc.weight"].reshape(-1), atol=2e-3)
+    np.testing.assert_allclose(t.values(), ts["h.1.mlp.c_fc.weight"].reshape(-1), atol=2e-3)
     reader = gguf.GGUFReader(str(path))
     ref = next(x for x in reader.tensors if x.name == t.name)
     assert int(ref.n_bytes) == t.nbytes
+    # Our Q8_0 decoder gives the same values as the gguf package's.
+    raw = t.read_raw(None)
+    np.testing.assert_array_equal(t.decode(raw), quants.dequantize(np.asarray(raw).reshape(1, -1),
+                                                                    gguf.GGMLQuantizationType.Q8_0).reshape(-1))
     r = inspect(m, bench_weights=20_000, repeat=2)
     assert r["architecture"]["total_layers"] == 2
-    assert r["weights"]["source"]["native_int8_weights"] > 0
     assert r["architecture"]["config"]["block_count"] == 2
+    q8 = r["storage"]["by_storage_type"]["Q8_0"]
+    assert q8["bits_per_weight"] == 8.5 and q8["code_bits_per_weight"] == 8
+    assert q8["decoder_metadata_bytes"] == q8["weights"] // 32 * 2
+    assert {x["storage_type"] for x in r["decode"]["by_storage_type"]} == {"Q8_0", "F32"}
+
+
+def test_q4_0_matches_gguf():
+    gguf = pytest.importorskip("gguf")
+    from gguf import quants
+    from inspectai.model.formats import _q4_0
+
+    a = (np.random.default_rng(3).standard_normal((8, 256)) * 0.05).astype(np.float32)
+    raw = quants.quantize(a, gguf.GGMLQuantizationType.Q4_0)
+    ref = quants.dequantize(raw, gguf.GGMLQuantizationType.Q4_0).reshape(-1)
+    np.testing.assert_array_equal(_q4_0(raw.reshape(-1)), ref)
 
 
 def test_onnx(tmp_path):
@@ -205,16 +247,28 @@ def test_plugin_codec(st_model, tmp_path):
     plug = tmp_path / "plug.py"
     plug.write_text(
         "import numpy as np\nname='identity plug'\n"
-        "def encode(q): return q.tobytes()\n"
-        "def decode(data, n): return np.frombuffer(data, np.int8)\n"
+        "def encode(x): return x.tobytes()\n"
+        "def decode(data, n): return np.frombuffer(data, np.float32)\n"
         "def metadata_bytes(): return 3\n"
     )
     broken = tmp_path / "broken.py"
-    broken.write_text("def encode(q): return b''\ndef decode(data, n): raise RuntimeError('nope')\n")
-    r = inspect(open_model(str(path)), bench_weights=20_000, repeat=2, codec_files=[str(plug), str(broken)])
-    by = {c["codec"]: c for c in r["decode"]["codecs"]}
-    assert by["identity plug"]["exact"] and by["identity plug"]["decoder_metadata_bytes"] == 3
+    broken.write_text("def encode(x): return b''\ndef decode(data, n): raise RuntimeError('nope')\n")
+    r = inspect(open_model(str(path)), bench_weights=40_000, repeat=2, codec_files=[str(plug), str(broken)])
+    p = r["plugins"]
+    assert p["storage_type"] == "F16" and p["input"] == "decoded float32 values"
+    by = {c["codec"]: c for c in p["codecs"]}
+    ok = by["identity plug"]
+    assert ok["exact"] and ok["decoder_metadata_bytes"] == 3 and ok["bits_per_weight"] == 32.0
+    assert ok["saving_pct_vs_model_storage"] == pytest.approx(-100.0)
     assert "RuntimeError" in by["broken"]["error"]
+
+
+def test_example_codec(st_model):
+    import os
+    path, _ = st_model
+    ex = os.path.join(os.path.dirname(__file__), "..", "examples", "models", "my_codec.py")
+    r = inspect(open_model(str(path)), bench=False, bench_weights=40_000, repeat=1, codec_files=[ex])
+    assert r["plugins"]["codecs"][0]["exact"]
 
 
 def test_category_names():
@@ -236,10 +290,12 @@ def test_cli(st_model, tmp_path):
     d = json.loads(out.stdout)
     assert d["architecture"]["total_layers"] == 3
     save = tmp_path / "r.json"
-    out = subprocess.run([sys.executable, "-m", "inspectai", "model", str(path), "--no-bench", "--save", str(save)],
+    out = subprocess.run([sys.executable, "-m", "inspectai", "model", str(path), "--bench-weights", "40000",
+                          "--repeat", "1", "--save", str(save)],
                          capture_output=True, text=True, timeout=120, env={"COLUMNS": "120", **__import__("os").environ})
     assert out.returncode == 0, out.stderr
-    for heading in ("Model", "Machine", "Storage", "Architecture", "Weights", "Per layer", "Largest tensors"):
+    for heading in ("Model", "Machine", "Storage", "Architecture", "Weights", "Per layer", "Largest tensors",
+                    "Decoding speed", "Total weights decoding time"):
         assert heading in out.stdout
     assert json.loads(save.read_text())["storage"]["file_bytes"] > 0
     bad = tmp_path / "x.txt"
