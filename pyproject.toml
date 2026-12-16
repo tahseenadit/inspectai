@@ -21,13 +21,16 @@ classifiers = [
     "Topic :: Software Development :: Debuggers",
     "Topic :: System :: Monitoring",
 ]
-dependencies = ["psutil>=5.9", "rich>=13"]
+dependencies = ["psutil>=5.9", "rich>=13", "numpy>=1.22"]
 
 [project.optional-dependencies]
 gpu = ["nvidia-ml-py>=12"]
+onnx = ["onnx"]
+torch = ["torch"]
+zstd = ["zstandard"]
 claude = ["anthropic", "claude-agent-sdk"]
 openai = ["openai-agents"]
-dev = ["pytest>=7", "fastapi", "uvicorn", "flask", "requests", "httpx", "anthropic", "openai-agents", "claude-agent-sdk"]
+dev = ["pytest>=7", "onnx", "gguf", "fastapi", "uvicorn", "flask", "requests", "httpx", "anthropic", "openai-agents", "claude-agent-sdk"]
 
 [project.scripts]
 inspectai = "inspectai.cli:main"

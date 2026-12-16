@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set
@@ -639,6 +640,54 @@ def _add_show_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--width", type=int, default=70, help="characters of argument / result text per call")
 
 
+def cmd_model(args: argparse.Namespace) -> int:
+    try:
+        from .model import ModelFormatError, inspect, open_model
+        from .model.report import render
+    except ImportError as exc:  # numpy missing
+        print(f"inspectai model needs numpy: pip install numpy ({exc})", file=sys.stderr)
+        return 2
+    from rich.console import Console
+
+    err = Console(stderr=True)
+    try:
+        model = open_model(args.path)
+    except ModelFormatError as exc:
+        err.print(f"[red]{exc}")
+        return 2
+    quiet = args.json or not sys.stderr.isatty()
+    status = None if quiet else err.status("reading the model")
+
+    def progress(msg: str) -> None:
+        if status is not None:
+            status.update(msg)
+
+    if status is not None:
+        status.start()
+    try:
+        report = inspect(model, sample=args.sample, full=args.full, bench_weights=args.bench_weights,
+                         repeat=args.repeat, bench=not args.no_bench, codec_files=args.codec,
+                         top=args.top, progress=progress)
+    except (ValueError, OSError) as exc:
+        if status is not None:
+            status.stop()
+        err.print(f"[red]{exc}")
+        return 2
+    finally:
+        if status is not None:
+            status.stop()
+    if args.save:
+        with open(args.save, "w", encoding="utf-8") as f:
+            json.dump(report, f, indent=2, default=str)
+    if args.json:
+        print(json.dumps(report, indent=2, default=str))
+    else:
+        render(report, max_layers=args.max_layers)
+        if args.save:
+            err.print(f"[dim]Saved the full report to {args.save}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="inspectai",
@@ -684,6 +733,23 @@ def build_parser() -> argparse.ArgumentParser:
     h.set_defaults(func=cmd_hook)
 
     sub.add_parser("doctor", help="check what works on this machine").set_defaults(func=cmd_doctor)
+
+    md = sub.add_parser("model", help="inspect a model file: storage, architecture, weights and decode speed")
+    md.add_argument("path", help="a .safetensors, .gguf, .onnx, .pt/.pth/.bin, .npy/.npz file or a model folder")
+    md.add_argument("--json", action="store_true", help="print the whole report as JSON instead")
+    md.add_argument("--save", metavar="FILE", help="also write the whole report as JSON to FILE")
+    md.add_argument("--sample", type=int, default=20_000_000, metavar="N",
+                    help="weights to sample for the histogram (default 20,000,000)")
+    md.add_argument("--full", action="store_true", help="read every weight instead of a sample")
+    md.add_argument("--bench-weights", type=int, default=1_000_000, metavar="N",
+                    help="weights to decode in the speed test (default 1,000,000)")
+    md.add_argument("--repeat", type=int, default=7, help="decode runs per codec; the median is shown (default 7)")
+    md.add_argument("--codec", action="append", metavar="FILE.py",
+                    help="add your own codec (a Python file with encode(q) and decode(data, n)); repeatable")
+    md.add_argument("--no-bench", action="store_true", help="skip the decode speed test")
+    md.add_argument("--top", type=int, default=15, help="largest tensors to list (default 15)")
+    md.add_argument("--max-layers", type=int, default=40, help="layers to show before folding the table")
+    md.set_defaults(func=cmd_model)
 
     lg = sub.add_parser("lineage", help="record and show which agent called which, with what data")
     lsub = lg.add_subparsers(dest="lineage_command", required=True)
