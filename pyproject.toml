@@ -25,7 +25,7 @@ dependencies = ["psutil>=5.9", "rich>=13"]
 
 [project.optional-dependencies]
 gpu = ["nvidia-ml-py>=12"]
-dev = ["pytest>=7"]
+dev = ["pytest>=7", "fastapi", "uvicorn", "flask", "requests", "httpx"]
 
 [project.scripts]
 linewatch = "linewatch.cli:main"

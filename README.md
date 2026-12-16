@@ -96,10 +96,49 @@ linewatch lineage run examples/agents_demo.py
 linewatch lineage run -a "*search_tool" examples/agents_demo.py --async
 ```
 
+### Trace a mock request through a running system
+
+If your agents run behind a web service, start the service with recording on, then send it a mock request through linewatch. You get back the response and the tree of every agent call that request caused, including calls into other services.
+
+```bash
+# terminal 1: start the system as usual, prefixed with `linewatch lineage serve --`
+linewatch lineage serve -- uvicorn app:app --port 8000
+linewatch lineage serve -- gunicorn app:app          # or flask run, python manage.py runserver, python server.py ...
+
+# terminal 2: send a mock request and see its lineage
+linewatch lineage request http://127.0.0.1:8000/tasks -d '{"goal": "Brief on battery storage", "topics": ["cost", "grid"]}'
+linewatch lineage request http://127.0.0.1:8000/tasks -d @mock_request.json --window   # live tree in a new window
+linewatch lineage traces                             # earlier traced requests
+linewatch lineage show --trace 428ae103457f          # show one again (--timeline, --full, --json work too)
+```
+
+```
+agent calls  trace 428ae103457f
+└── mock request POST http://127.0.0.1:8000/tasks(body={'goal': 'Brief on battery storage', …})  → HTTP 200: {...}  523 ms
+    └── request POST /tasks  → HTTP 200  476 ms  pid 1031
+        └── orchestrator OrchestratorAgent.run(task=Task(goal='Brief on battery storage', …))  → {...}  415 ms
+            ├── researcher ResearchAgent.run(topic='cost')  → {...}  101 ms
+            ├── researcher ResearchAgent.run(topic='grid')  → {...}  101 ms
+            └── request POST /agents/write  → HTTP 200  204 ms
+                └── writer WriterAgent.run(notes=[...], audience='investors')  → '...'  201 ms
+```
+
+How it works: `lineage request` adds `X-Linewatch-Trace` and `X-Linewatch-Parent` headers. Inside the system, linewatch hooks **FastAPI/Starlette, Flask and Django** (WSGI and ASGI) when they are imported, without code changes, and records the agent calls made while handling a traced request. Outgoing calls made with **requests, httpx or aiohttp** pass the headers on, so agent services that call each other end up in one tree, as long as each of them runs under `lineage serve`. Forked workers (gunicorn, multiprocessing) are recorded too. Other frameworks can wrap their app with `linewatch.webtrace.asgi_middleware(app)` or `wsgi_middleware(app)`.
+
+By default only requests sent by `lineage request` are recorded, so normal traffic is not. `--all-requests` traces every request, and `--all-calls` also records agent calls made outside requests (background jobs).
+
+Try it with the included mock service (`pip install fastapi uvicorn requests`):
+
+```bash
+cd examples && linewatch lineage serve -- uvicorn agent_service:app --port 8000
+linewatch lineage request http://127.0.0.1:8000/tasks -d '{"goal": "x", "topics": ["a", "b"]}'
+```
+
 Lineage limits:
 
 * Memory and CPU per call are process-wide before/after differences, so calls that run at the same time share them.
-* Calls between processes or machines (subprocesses, remote agents over HTTP) appear as separate runs, not one tree.
+* The system has to be Python, with linewatch installed in its environment. Run files are written on the machine where each service runs; `lineage request` reads them from `~/.linewatch` (or `LINEWATCH_HOME`), so for Docker or remote services mount or share that directory. Reading traces from a remote system over the network is not supported yet.
+* Work handed to a queue (Celery, RQ, Kafka) or to a subprocess does not carry the trace yet, so it shows up separately; only HTTP calls made with requests, httpx and aiohttp, threads, thread pools and asyncio tasks keep the trace.
 * On Python 3.10 and 3.11, pattern tracking uses `sys.setprofile`: async functions need the `@linewatch.agent` decorator, exceptions are recorded without their type, and every Python call pays a small cost while recording.
 
 ## Uninstalling

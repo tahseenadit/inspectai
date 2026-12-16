@@ -12,7 +12,7 @@ def _start() -> None:
         return
     home = os.environ.get("LINEWATCH_HOME") or os.path.join(os.path.expanduser("~"), ".linewatch")
     try:
-        if os.path.getsize(os.path.join(home, "agents.json")) > 0:
+        if os.environ.get("LINEWATCH_LINEAGE") or os.path.getsize(os.path.join(home, "agents.json")) > 0:
             from .lineage import start_from_config
 
             start_from_config()

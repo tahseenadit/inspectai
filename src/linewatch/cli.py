@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-from typing import Iterable, List, Optional, Sequence, Set
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set
 
 from . import __version__
 from .registry import (
@@ -233,10 +233,10 @@ def cmd_doctor(ns: argparse.Namespace) -> int:
     return 0
 
 
-def _print_run(path: str, ns: argparse.Namespace) -> None:
+def _print_run(path: Any, ns: argparse.Namespace) -> None:
     from .lineage import Run, build_tree, timeline_lines
 
-    run = Run(path)
+    run = Run(path) if isinstance(path, str) else path
     if getattr(ns, "json", False):
         import json
 
@@ -294,9 +294,39 @@ def cmd_lineage_run(ns: argparse.Namespace) -> int:
     return code
 
 
-def cmd_lineage_show(ns: argparse.Namespace) -> int:
-    from .lineage import Run, build_tree, find_run, runs_dir
+def _follow_trace(trace_id: str, ns: argparse.Namespace) -> int:
+    import time
 
+    from rich.console import Console
+    from rich.live import Live
+
+    from .lineage import Trace, build_tree
+
+    console = Console()
+    console.set_window_title(f"linewatch trace {trace_id}")
+    trace = Trace(trace_id)
+    try:
+        with Live(build_tree(trace, full=ns.full, width=ns.width), console=console, refresh_per_second=8) as live:
+            while True:
+                if trace.refresh():
+                    live.update(build_tree(trace, full=ns.full, width=ns.width))
+                time.sleep(0.15)
+    except KeyboardInterrupt:
+        return 0
+
+
+def cmd_lineage_show(ns: argparse.Namespace) -> int:
+    from .lineage import Run, Trace, build_tree, find_run, runs_dir
+
+    if ns.trace:
+        if ns.follow:
+            return _follow_trace(ns.trace, ns)
+        trace = Trace(ns.trace)
+        if not trace.calls:
+            print(f"No calls recorded for trace {ns.trace}.", file=sys.stderr)
+            return 1
+        _print_run(trace, ns)
+        return 0
     if ns.follow:
         import time
 
@@ -351,6 +381,154 @@ def cmd_lineage_list(ns: argparse.Namespace) -> int:
         argv = " ".join(run.info.get("argv", []))
         print(f"{run.id}  {when}  {len(run.calls):4d} calls  {argv}")
     return 0
+
+
+def cmd_lineage_traces(ns: argparse.Namespace) -> int:
+    import time
+
+    from .lineage import recent_traces
+
+    traces = recent_traces(ns.limit)
+    if not traces:
+        print("No traced requests yet. Send one with: linewatch lineage request URL")
+        return 0
+    for trace_id, t, first in traces:
+        print(f"{trace_id}  {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(t))}  {first}")
+    return 0
+
+
+def _parse_headers(items: Optional[List[str]]) -> Dict[str, str]:
+    headers: Dict[str, str] = {}
+    for item in items or []:
+        if ":" not in item:
+            raise SystemExit(f"error: header must look like 'Name: value', got {item!r}")
+        k, v = item.split(":", 1)
+        headers[k.strip()] = v.strip()
+    return headers
+
+
+def _read_data(value: Optional[str]) -> Optional[bytes]:
+    if value is None:
+        return None
+    if value.startswith("@"):
+        if value == "@-":
+            return sys.stdin.buffer.read()
+        with open(value[1:], "rb") as fh:
+            return fh.read()
+    return value.encode("utf-8")
+
+
+def cmd_lineage_request(ns: argparse.Namespace) -> int:
+    import time
+
+    from . import lineage, webtrace
+    from .lineage import Recorder, Trace
+
+    data = _read_data(ns.data)
+    if ns.json_body is not None:
+        data = _read_data(ns.json_body)
+    headers = _parse_headers(ns.header)
+    if data is not None and not any(k.lower() == "content-type" for k in headers):
+        stripped = data.lstrip()[:1]
+        if ns.json_body is not None or stripped in (b"{", b"["):
+            headers["Content-Type"] = "application/json"
+    method = (ns.method or ("POST" if data is not None else "GET")).upper()
+
+    trace_id = webtrace.new_trace_id()
+    rec = Recorder([], max_len=ns.max_len, web=False)
+    rec.start()
+    t_token = lineage._trace.set(trace_id)
+    body_text: Any = data.decode("utf-8", "replace") if data is not None else None
+    if body_text is not None:
+        try:
+            import json
+
+            body_text = json.loads(body_text)
+        except ValueError:
+            pass
+    args = {"url": ns.url}
+    if body_text is not None:
+        args["body"] = body_text
+    started = rec.start_call("mock request", f"{method} {ns.url}", args)
+    assert started is not None
+    call_id, token, info = started
+    headers[webtrace.TRACE_HEADER] = trace_id
+    headers[webtrace.PARENT_HEADER] = f"{rec.run_id}:{call_id}"
+    if ns.window:
+        from .terminal import open_in_new_terminal
+
+        open_in_new_terminal([sys.executable, "-m", "linewatch", "lineage", "show", "--trace", trace_id, "--follow"])
+    print(f"→ {method} {ns.url}   trace {trace_id}", file=sys.stderr)
+    status: Optional[int] = None
+    try:
+        status, _resp_headers, resp_body = webtrace.send_request(ns.url, method, data, headers, timeout=ns.timeout)
+    except Exception as exc:
+        rec.end_call(call_id, token, info, error=exc)
+        lineage._trace.reset(t_token)
+        rec.stop()
+        print(f"error: request failed: {exc}", file=sys.stderr)
+        return 2
+    text = resp_body.decode("utf-8", "replace")
+    rec.end_call(call_id, token, info, result=f"HTTP {status}: {text}", raw_result=True)
+    lineage._trace.reset(t_token)
+    rec.stop()
+    print(f"← HTTP {status}  {text[:ns.max_len] + ('…' if len(text) > ns.max_len else '')}", file=sys.stderr)
+
+    # Agents may still be working after the response (background tasks): wait until quiet.
+    trace = Trace(trace_id, since=time.time() - 5)
+    quiet_since = time.time()
+    deadline = time.time() + ns.timeout
+    while time.time() < deadline:
+        if trace.refresh():
+            quiet_since = time.time()
+        if time.time() - quiet_since >= ns.wait and (trace.finished or time.time() - quiet_since >= ns.wait * 3):
+            break
+        time.sleep(0.1)
+    print(file=sys.stderr)
+    if len(trace.calls) <= 1:
+        print(
+            "The system recorded nothing for this request. Is it running with recording on "
+            "(`linewatch lineage serve ...` or `linewatch lineage watch`), with linewatch installed in its "
+            "Python environment, and on this machine (or sharing LINEWATCH_HOME)?",
+            file=sys.stderr,
+        )
+    _print_run(trace, ns)
+    print(f"\ntrace id: {trace_id}   (linewatch lineage show --trace {trace_id})", file=sys.stderr)
+    return 0 if status is not None and status < 400 else 1
+
+
+def cmd_lineage_serve(ns: argparse.Namespace) -> int:
+    import json
+    import shutil
+    import subprocess
+
+    from .hook import install_hook
+    from .lineage import DEFAULT_PATTERNS, ENV_CONFIG
+
+    cmd = list(ns.command)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        raise SystemExit("usage: linewatch lineage serve [-a PATTERN]... -- COMMAND [ARGS...]\n"
+                         "  e.g. linewatch lineage serve -- uvicorn app:app --port 8000")
+    if cmd[0].endswith(".py"):
+        cmd = [sys.executable, *cmd]
+    elif shutil.which(cmd[0]) is None:
+        raise SystemExit(f"error: command not found: {cmd[0]}")
+    if not install_hook():
+        raise SystemExit("error: could not install the start-up hook (site-packages is not writable)")
+    patterns = (ns.agents or []) + ([] if ns.no_defaults else DEFAULT_PATTERNS)
+    config = {"patterns": patterns, "max_len": ns.max_len, "only_traced": not ns.all_calls,
+              "trace_all": ns.all_requests}
+    env = dict(os.environ)
+    env[ENV_CONFIG] = json.dumps(config)
+    print(f"linewatch: recording agent calls for traced requests ({', '.join(patterns) or 'decorated functions only'})",
+          file=sys.stderr)
+    print("linewatch: send a mock request with: linewatch lineage request URL -d '{...}'", file=sys.stderr)
+    try:
+        return subprocess.call(cmd, env=env)
+    except KeyboardInterrupt:
+        return 130
 
 
 def cmd_lineage_watch(ns: argparse.Namespace) -> int:
@@ -450,11 +628,39 @@ def build_parser() -> argparse.ArgumentParser:
     ls_ = lsub.add_parser("show", help="show the call tree of a recorded run")
     ls_.add_argument("run", nargs="?", default="latest", help="run id (or a unique part of it); default: latest")
     ls_.add_argument("--follow", action="store_true", help="keep updating while the run is in progress")
+    ls_.add_argument("--trace", help="show one traced request (from `lineage request`) across all processes")
     _add_show_args(ls_)
     ls_.set_defaults(func=cmd_lineage_show)
     ll = lsub.add_parser("list", help="list recorded runs")
     ll.add_argument("--limit", type=int, default=20)
     ll.set_defaults(func=cmd_lineage_list)
+    lq = lsub.add_parser("request", help="send a mock request to a running system and show the agent calls it caused")
+    lq.add_argument("url")
+    lq.add_argument("-X", "--method", help="HTTP method (default: POST with data, else GET)")
+    lq.add_argument("-d", "--data", help="request body; @file.json reads a file, @- reads stdin")
+    lq.add_argument("--json", dest="json_body", metavar="DATA", help="like -d but always sends Content-Type: application/json")
+    lq.add_argument("-H", "--header", action="append", help="extra header, 'Name: value' (repeatable)")
+    lq.add_argument("--wait", type=float, default=1.0,
+                    help="seconds without new calls before the tree is shown (default 1)")
+    lq.add_argument("--timeout", type=float, default=120.0, help="give up after this many seconds")
+    lq.add_argument("--max-len", type=int, default=200)
+    lq.add_argument("--window", action="store_true", help="also show the tree live in a new terminal window")
+    lq.add_argument("--full", action="store_true")
+    lq.add_argument("--timeline", action="store_true")
+    lq.add_argument("--json-out", dest="json", action="store_true", help="print the tree as JSON")
+    lq.add_argument("--width", type=int, default=70)
+    lq.set_defaults(func=cmd_lineage_request)
+    lsv = lsub.add_parser("serve", help="start a system (web server, worker...) with agent call recording on")
+    _add_pattern_args(lsv)
+    lsv.add_argument("--all-requests", action="store_true",
+                     help="trace every incoming request, not only those sent by `lineage request`")
+    lsv.add_argument("--all-calls", action="store_true",
+                     help="also record agent calls that happen outside a traced request")
+    lsv.add_argument("command", nargs=argparse.REMAINDER)
+    lsv.set_defaults(func=cmd_lineage_serve)
+    lt = lsub.add_parser("traces", help="list traced requests")
+    lt.add_argument("--limit", type=int, default=20)
+    lt.set_defaults(func=cmd_lineage_traces)
     lw = lsub.add_parser("watch", help="record agent calls whenever Python runs in this environment (start-up hook)")
     _add_pattern_args(lw)
     lw.set_defaults(func=cmd_lineage_watch)

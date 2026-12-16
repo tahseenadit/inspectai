@@ -39,6 +39,10 @@ DEFAULT_PATTERNS = [
 ]
 
 _current: contextvars.ContextVar[Optional[int]] = contextvars.ContextVar("linewatch_agent_call", default=None)
+# Set while handling a traced request (see webtrace.py): the trace id, and the
+# call in another process that sent the request ("<run id>:<call id>").
+_trace: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("linewatch_trace", default=None)
+_remote_parent: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("linewatch_remote_parent", default=None)
 _recorder: Optional["Recorder"] = None
 _decorated_codes: set = set()
 
@@ -98,31 +102,49 @@ def code_args(code: Any, local_vars: Dict[str, Any]) -> Dict[str, Any]:
 
 class Recorder:
     def __init__(self, patterns: Sequence[str] = (), max_len: int = 200, run_id: Optional[str] = None,
-                 measure: bool = True) -> None:
+                 measure: bool = True, only_traced: bool = False, trace_all: bool = False,
+                 web: bool = True) -> None:
         self.patterns = list(patterns)
+        # only_traced: record only calls made while handling a traced request.
+        # trace_all: give every incoming web request a trace, not just those sent by linewatch.
+        self.only_traced = only_traced
+        self.trace_all = trace_all
+        self.web = web
+        self.max_len = max_len
+        self._measure = measure
         self.rep = make_repr(max_len)
+        self.pid = os.getpid()
+        self._lock = threading.Lock()
+        self._new_run(run_id)
+        self._match_cache: Dict[Any, Optional[str]] = {}
+        self.backend: Optional[str] = None
+        self._tool_id: Optional[int] = None
+        self._patched: List[Tuple[Any, str, Any]] = []
+
+    def _new_run(self, run_id: Optional[str] = None) -> None:
         self.pid = os.getpid()
         self.run_id = run_id or time.strftime("%Y%m%d-%H%M%S") + f"-{self.pid}-{os.urandom(2).hex()}"
         ensure_home()
         os.makedirs(runs_dir(), exist_ok=True)
         self.path = os.path.join(runs_dir(), f"{self.run_id}.jsonl")
         self._ids = itertools.count(1)
-        self._lock = threading.Lock()
         self._open: Dict[Any, Tuple[int, Any, Dict[str, Any]]] = {}  # frame -> (call id, token, start info)
-        self._match_cache: Dict[Any, Optional[str]] = {}
+        self._header_written = False
+        self._started_at = time.time()
         self._proc = None
-        if measure:
+        if self._measure:
             try:
                 import psutil
 
                 self._proc = psutil.Process(self.pid)
             except Exception:
                 self._proc = None
-        self.backend: Optional[str] = None
-        self._tool_id: Optional[int] = None
-        self._patched: List[Tuple[Any, str, Any]] = []
-        self._started_at = time.time()
-        self._header_written = False
+
+    def _after_fork(self) -> None:
+        # Forked workers (gunicorn, multiprocessing) get their own run file and ids.
+        if _recorder is self:
+            self._lock = threading.Lock()
+            self._new_run()
 
     def _write_header(self) -> None:
         # Written lazily so processes that never call an agent leave no run file.
@@ -153,7 +175,10 @@ class Recorder:
 
     # ----- call start / end, shared by every backend -----
 
-    def start_call(self, agent: str, fn: str, args: Dict[str, Any]) -> Tuple[int, Any, Dict[str, Any]]:
+    def start_call(self, agent: str, fn: str, args: Dict[str, Any]) -> Optional[Tuple[int, Any, Dict[str, Any]]]:
+        trace = _trace.get()
+        if self.only_traced and trace is None:
+            return None
         if not self._header_written:
             self._write_header()
         call_id = next(self._ids)
@@ -168,23 +193,29 @@ class Recorder:
             task = current_task.get_name() if current_task is not None else None
         except Exception:
             task = None
-        self.write({
-            "type": "call", "id": call_id, "parent": parent, "agent": agent, "fn": fn,
+        event: Dict[str, Any] = {
+            "type": "call", "run": self.run_id, "id": call_id, "parent": parent, "agent": agent, "fn": fn,
             "args": {k: safe_repr(v, self.rep) for k, v in args.items()},
             "t": time.time(), "thread": threading.current_thread().name, "task": task,
             "pid": self.pid, "rss": info.get("rss"),
-        })
+        }
+        if trace is not None:
+            event["trace"] = trace
+            if parent is None and _remote_parent.get():
+                event["remote_parent"] = _remote_parent.get()
+        self.write(event)
         return call_id, token, info
 
     def end_call(self, call_id: int, token: Any, info: Dict[str, Any], result: Any = None,
-                 error: Optional[BaseException] = None, parent: Optional[int] = None) -> None:
+                 error: Optional[BaseException] = None, parent: Optional[int] = None,
+                 raw_result: bool = False) -> None:
         try:
             _current.reset(token)
         except (ValueError, RuntimeError):
             _current.set(parent)  # ended in another context (e.g. a cancelled task)
         usage = self._usage()
         event: Dict[str, Any] = {
-            "type": "return", "id": call_id, "t": time.time(),
+            "type": "return", "run": self.run_id, "id": call_id, "t": time.time(),
             "duration": time.perf_counter() - info["t0"],
         }
         if isinstance(error, _UnwoundByException):
@@ -192,7 +223,7 @@ class Recorder:
         elif error is not None:
             event["error"] = f"{type(error).__name__}: {safe_repr(str(error), self.rep)}"
         else:
-            event["result"] = safe_repr(result, self.rep)
+            event["result"] = _clip(str(result), self.max_len) if raw_result else safe_repr(result, self.rep)
         if "rss" in usage and "rss" in info:
             event["rss"] = usage["rss"]
             event["rss_delta"] = usage["rss"] - info["rss"]
@@ -227,7 +258,10 @@ class Recorder:
         args.pop("cls", None)
         label = agent_label(_qualname(code, frame), self_obj)
         parent = _current.get()
-        call_id, token, info = self.start_call(label, fn, args)
+        started = self.start_call(label, fn, args)
+        if started is None:
+            return
+        call_id, token, info = started
         info["parent"] = parent
         self._open[frame] = (call_id, token, info)
 
@@ -245,6 +279,13 @@ class Recorder:
         _recorder = self
         self._started_at = time.time()
         self._patch_threads()
+        if hasattr(os, "register_at_fork") and not getattr(self, "_fork_registered", False):
+            os.register_at_fork(after_in_child=self._after_fork)
+            self._fork_registered = True
+        if self.web:
+            from . import webtrace
+
+            webtrace.install()
         if self.patterns:
             if hasattr(sys, "monitoring") and self._start_monitoring():
                 self.backend = "monitoring"
@@ -275,7 +316,7 @@ class Recorder:
         # Close calls still open (program exiting inside an agent).
         for frame in list(self._open):
             call_id, token, info = self._open.pop(frame)
-            self.write({"type": "return", "id": call_id, "t": time.time(),
+            self.write({"type": "return", "run": self.run_id, "id": call_id, "t": time.time(),
                         "duration": time.perf_counter() - info["t0"], "error": "unfinished at exit"})
         for owner, attr, original in reversed(self._patched):
             setattr(owner, attr, original)
@@ -477,7 +518,10 @@ def agent(name: Optional[str] = None) -> Callable[[Callable[..., Any]], Callable
                     return await func(*args, **kwargs)
                 label, values = describe(args, kwargs)
                 parent = _current.get()
-                call_id, token, info = rec.start_call(label, fn_name, values)
+                started = rec.start_call(label, fn_name, values)
+                if started is None:
+                    return await func(*args, **kwargs)
+                call_id, token, info = started
                 try:
                     result = await func(*args, **kwargs)
                 except BaseException as exc:
@@ -495,7 +539,10 @@ def agent(name: Optional[str] = None) -> Callable[[Callable[..., Any]], Callable
                 return func(*args, **kwargs)
             label, values = describe(args, kwargs)
             parent = _current.get()
-            call_id, token, info = rec.start_call(label, fn_name, values)
+            started = rec.start_call(label, fn_name, values)
+            if started is None:
+                return func(*args, **kwargs)
+            call_id, token, info = started
             try:
                 result = func(*args, **kwargs)
             except BaseException as exc:
@@ -516,7 +563,14 @@ def agent(name: Optional[str] = None) -> Callable[[Callable[..., Any]], Callable
 class Call:
     def __init__(self, event: Dict[str, Any]) -> None:
         self.id: int = event["id"]
+        self.run: str = event.get("run", "")
+        self.key = f"{self.run}:{self.id}"
         self.parent: Optional[int] = event.get("parent")
+        self.parent_key: Optional[str] = (
+            f"{self.run}:{self.parent}" if self.parent is not None else event.get("remote_parent")
+        )
+        self.trace: Optional[str] = event.get("trace")
+        self.pid: Optional[int] = event.get("pid")
         self.agent: str = event.get("agent", "?")
         self.fn: str = event.get("fn", "?")
         self.args: Dict[str, str] = event.get("args") or {}
@@ -597,6 +651,100 @@ class Run:
         return self.info.get("t") or (self.roots[0].t if self.roots else 0.0)
 
 
+class Trace:
+    """Every recorded call that belongs to one trace, across processes and services."""
+
+    def __init__(self, trace_id: str, since: float = 0.0) -> None:
+        self.trace_id = trace_id
+        self.since = since
+        self.info: Dict[str, Any] = {"argv": [f"trace {trace_id}"]}
+        self.calls: Dict[str, Call] = {}
+        self.roots: List[Call] = []
+        self._positions: Dict[str, int] = {}
+        self.refresh()
+
+    @property
+    def id(self) -> str:
+        return self.trace_id
+
+    @property
+    def start(self) -> float:
+        return min((c.t for c in self.calls.values()), default=0.0)
+
+    def refresh(self) -> bool:
+        changed = False
+        needle = f'"trace":"{self.trace_id}"'
+        for path in list_runs():
+            try:
+                if os.path.getmtime(path) < self.since - 1:
+                    continue
+                with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                    fh.seek(self._positions.get(path, 0))
+                    data = fh.read()
+            except OSError:
+                continue
+            complete, sep, _ = data.rpartition("\n")
+            if not sep:
+                continue
+            self._positions[path] = self._positions.get(path, 0) + len((complete + "\n").encode("utf-8"))
+            for line in complete.splitlines():
+                if '"type":"return"' in line:
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue
+                    call = self.calls.get(f"{event.get('run', '')}:{event.get('id')}")
+                    if call is not None:
+                        call.end = event
+                        changed = True
+                elif needle in line:
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue
+                    if event.get("type") == "call":
+                        call = Call(event)
+                        self.calls[call.key] = call
+                        changed = True
+        if changed:
+            self._link()
+        return changed
+
+    def _link(self) -> None:
+        for call in self.calls.values():
+            call.children = []
+        self.roots = []
+        for call in sorted(self.calls.values(), key=lambda c: c.t):
+            parent = self.calls.get(call.parent_key) if call.parent_key else None
+            (parent.children if parent else self.roots).append(call)
+
+    @property
+    def finished(self) -> bool:
+        return bool(self.calls) and all(c.end is not None for c in self.calls.values())
+
+
+def recent_traces(limit: int = 20) -> List[Tuple[str, float, str]]:
+    """(trace id, first seen, first call) for traces in recent run files, newest last."""
+    seen: Dict[str, Tuple[float, str]] = {}
+    for path in list_runs()[-200:]:
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if '"trace":"' not in line or '"type":"call"' not in line:
+                        continue
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue
+                    trace = event.get("trace")
+                    if trace and (trace not in seen or event.get("t", 0) < seen[trace][0]):
+                        seen[trace] = (event.get("t", 0.0), f"{event.get('agent')} {event.get('fn')}")
+        except OSError:
+            continue
+    items = sorted(((k, v[0], v[1]) for k, v in seen.items()), key=lambda x: x[1])
+    return items[-limit:]
+
+
 def list_runs() -> List[str]:
     try:
         names = [n for n in os.listdir(runs_dir()) if n.endswith(".jsonl")]
@@ -627,11 +775,18 @@ def _fmt_args(args: Dict[str, str], width: int) -> str:
     return text if len(text) <= width else text[: width - 1] + "…"
 
 
+def _short_fn(fn: str) -> str:
+    if " " in fn or "/" in fn:  # "POST /tasks", "GET http://…": not a Python name
+        return fn
+    parts = fn.rsplit(".", 2)
+    return ".".join(parts[-2:]) if len(parts) > 1 else fn
+
+
 def _clip(text: str, width: int) -> str:
     return text if len(text) <= width else text[: width - 1] + "…"
 
 
-def build_tree(run: Run, full: bool = False, width: int = 70) -> Any:
+def build_tree(run: Any, full: bool = False, width: int = 70) -> Any:
     from rich.text import Text
     from rich.tree import Tree
 
@@ -640,9 +795,12 @@ def build_tree(run: Run, full: bool = False, width: int = 70) -> Any:
     info = run.info
     title = Text()
     title.append("agent calls", style="bold cyan")
-    title.append(f"  run {run.id}", style="dim")
-    if info.get("argv"):
-        title.append(f"  {' '.join(info['argv'])}", style="dim")
+    if isinstance(run, Trace):
+        title.append(f"  trace {run.id}", style="dim")
+    else:
+        title.append(f"  run {run.id}", style="dim")
+        if info.get("argv"):
+            title.append(f"  {' '.join(info['argv'])}", style="dim")
     root = Tree(title)
 
     def add(node: Any, call: Call) -> None:
@@ -650,8 +808,7 @@ def build_tree(run: Run, full: bool = False, width: int = 70) -> Any:
         offset = call.t - run.start if run.start else 0.0
         line.append(f"+{offset:7.3f}s ", style="dim")
         line.append(call.agent, style="bold magenta" if call.parent is None else "bold")
-        short_fn = call.fn.rsplit(".", 2)
-        line.append(f" {'.'.join(short_fn[-2:]) if len(short_fn) > 1 else call.fn}", style="dim")
+        line.append(f" {_short_fn(call.fn)}", style="dim")
         if not full:
             line.append(f"({_fmt_args(call.args, width)})")
         end = call.end
@@ -670,6 +827,8 @@ def build_tree(run: Run, full: bool = False, width: int = 70) -> Any:
         where = call.task or (call.thread if call.thread and call.thread != "MainThread" else None)
         if where:
             line.append(f"  [{where}]", style="dim")
+        if call.parent is None and getattr(call, "pid", None):
+            line.append(f"  pid {call.pid}", style="dim")
         child = node.add(line)
         if full:
             for k, v in call.args.items():
@@ -686,11 +845,13 @@ def build_tree(run: Run, full: bool = False, width: int = 70) -> Any:
     return root
 
 
-def timeline_lines(run: Run) -> List[str]:
+def timeline_lines(run: Any) -> List[str]:
     """Flat, time-ordered list of every call and return (``--timeline``)."""
     events: List[Tuple[float, str]] = []
     for call in run.calls.values():
-        parent = run.calls.get(call.parent) if call.parent else None
+        parent = run.calls.get(call.parent_key) if call.parent_key else None
+        if parent is None and call.parent is not None:
+            parent = run.calls.get(call.parent)
         caller = parent.agent if parent else "(top level)"
         events.append((call.t, f"{caller} → {call.agent}  {_fmt_args(call.args, 90)}"))
         if call.end:
@@ -705,13 +866,25 @@ def timeline_lines(run: Run) -> List[str]:
 # hook support
 
 
+ENV_CONFIG = "LINEWATCH_LINEAGE"
+
+
 def load_agent_config() -> Optional[Dict[str, Any]]:
+    """Settings for the start-up hook: from $LINEWATCH_LINEAGE (lineage serve) or agents.json (lineage watch)."""
+    env = os.environ.get(ENV_CONFIG)
+    if env:
+        try:
+            data = json.loads(env)
+            if isinstance(data, dict):
+                return data
+        except ValueError:
+            pass
     try:
         with open(agents_config_path(), "r", encoding="utf-8") as fh:
             data = json.load(fh)
     except (OSError, ValueError):
         return None
-    return data if data.get("patterns") else None
+    return data if isinstance(data, dict) and data.get("patterns") is not None else None
 
 
 def save_agent_config(patterns: Sequence[str], max_len: int = 200) -> None:
@@ -733,7 +906,8 @@ def start_from_config() -> Optional[Recorder]:
     config = load_agent_config()
     if not config or _recorder is not None:
         return None
-    rec = Recorder(config["patterns"], max_len=int(config.get("max_len", 200)))
+    rec = Recorder(config["patterns"], max_len=int(config.get("max_len", 200)),
+                   only_traced=bool(config.get("only_traced")), trace_all=bool(config.get("trace_all")))
     rec.start()
     import atexit
 
