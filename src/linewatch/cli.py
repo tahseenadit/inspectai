@@ -233,6 +233,165 @@ def cmd_doctor(ns: argparse.Namespace) -> int:
     return 0
 
 
+def _print_run(path: str, ns: argparse.Namespace) -> None:
+    from .lineage import Run, build_tree, timeline_lines
+
+    run = Run(path)
+    if getattr(ns, "json", False):
+        import json
+
+        print(json.dumps({"run": run.id, "info": run.info, "calls": [c.to_dict() for c in run.roots]}, indent=2))
+        return
+    if getattr(ns, "timeline", False):
+        print("\n".join(timeline_lines(run)) or "no agent calls recorded")
+        return
+    from rich.console import Console
+
+    Console().print(build_tree(run, full=getattr(ns, "full", False), width=getattr(ns, "width", 70)))
+
+
+def cmd_lineage_run(ns: argparse.Namespace) -> int:
+    import runpy
+
+    from .lineage import DEFAULT_PATTERNS, Recorder, active
+    from .terminal import open_in_new_terminal
+
+    if not ns.script:
+        raise SystemExit("usage: linewatch lineage run [-a PATTERN]... script.py [args...]")
+    script = ns.script[0]
+    if not os.path.isfile(script):
+        raise SystemExit(f"error: no such file: {script}")
+    existing = active()
+    if existing is not None:  # the start-up hook started one; ours replaces it
+        existing.stop()
+    patterns = (ns.agents or []) + ([] if ns.no_defaults else DEFAULT_PATTERNS)
+    rec = Recorder(patterns, max_len=ns.max_len)
+    if ns.window:
+        if open_in_new_terminal([sys.executable, "-m", "linewatch", "lineage", "show", rec.run_id, "--follow"]):
+            import time
+
+            time.sleep(1.0)  # give the window a moment to start
+        else:
+            print("linewatch: could not open a new terminal window", file=sys.stderr)
+    rec.start()
+    sys.argv = list(ns.script)
+    sys.path.insert(0, os.path.dirname(os.path.abspath(script)))
+    code = 0
+    try:
+        runpy.run_path(script, run_name="__main__")
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+    finally:
+        rec.stop()
+    if not os.path.exists(rec.path):
+        print(f"\nlinewatch: no agent calls matched {patterns}. Add patterns with -a, e.g. -a '*Planner.plan'.",
+              file=sys.stderr)
+        return code
+    if not ns.quiet:
+        print(file=sys.stderr)
+        _print_run(rec.path, ns)
+    print(f"\nrun id: {rec.run_id}   (linewatch lineage show {rec.run_id})", file=sys.stderr)
+    return code
+
+
+def cmd_lineage_show(ns: argparse.Namespace) -> int:
+    from .lineage import Run, build_tree, find_run, runs_dir
+
+    if ns.follow:
+        import time
+
+        from rich.console import Console
+        from rich.live import Live
+
+        console = Console()
+        console.set_window_title("linewatch lineage")
+        path = find_run(ns.run) if ns.run != "latest" else None
+        target = ns.run if ns.run != "latest" else None
+        try:
+            run = None
+            with Live(console=console, refresh_per_second=8) as live:
+                while True:
+                    if run is None:
+                        candidate = find_run(target) if target else (path or find_run("latest"))
+                        if candidate is None and target:
+                            candidate_path = os.path.join(runs_dir(), f"{target}.jsonl")
+                            candidate = candidate_path if os.path.exists(candidate_path) else None
+                        if candidate:
+                            run = Run(candidate)
+                            live.update(build_tree(run, full=ns.full, width=ns.width))
+                        else:
+                            from rich.text import Text
+
+                            live.update(Text("waiting for the first agent call…", style="dim"))
+                    elif run.refresh():
+                        live.update(build_tree(run, full=ns.full, width=ns.width))
+                    time.sleep(0.15)
+        except KeyboardInterrupt:
+            return 0
+    path = find_run(ns.run)
+    if path is None:
+        print("No recorded runs. Record one with: linewatch lineage run script.py", file=sys.stderr)
+        return 1
+    _print_run(path, ns)
+    return 0
+
+
+def cmd_lineage_list(ns: argparse.Namespace) -> int:
+    import time
+
+    from .lineage import Run, list_runs
+
+    runs = list_runs()
+    if not runs:
+        print("No recorded runs.")
+        return 0
+    for path in runs[-ns.limit:]:
+        run = Run(path)
+        when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(run.start)) if run.start else "?"
+        argv = " ".join(run.info.get("argv", []))
+        print(f"{run.id}  {when}  {len(run.calls):4d} calls  {argv}")
+    return 0
+
+
+def cmd_lineage_watch(ns: argparse.Namespace) -> int:
+    from .hook import install_hook
+    from .lineage import DEFAULT_PATTERNS, save_agent_config
+
+    patterns = (ns.agents or []) + ([] if ns.no_defaults else DEFAULT_PATTERNS)
+    save_agent_config(patterns, max_len=ns.max_len)
+    hook = install_hook()
+    print("Recording agent calls in every Python process of this environment:")
+    for p in patterns:
+        print(f"  {p}")
+    if hook:
+        print("Run your program as usual, then: linewatch lineage show")
+    else:
+        print("Could not install the start-up hook; use `linewatch lineage run script.py` instead.")
+    return 0
+
+
+def cmd_lineage_unwatch(ns: argparse.Namespace) -> int:
+    from .lineage import clear_agent_config
+
+    print("Stopped recording agent calls." if clear_agent_config() else "Agent call recording was not on.")
+    return 0
+
+
+def _add_pattern_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("-a", "--agent", dest="agents", action="append", metavar="PATTERN",
+                   help="function to track, as a glob on Class.method or module.Class.method (repeatable)")
+    p.add_argument("--no-defaults", action="store_true",
+                   help="track only the -a patterns, not the default *Agent.run/invoke/... patterns")
+    p.add_argument("--max-len", type=int, default=200, help="shorten argument and result text to this length")
+
+
+def _add_show_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--full", action="store_true", help="show every argument and result on its own line")
+    p.add_argument("--timeline", action="store_true", help="flat time-ordered list of calls and returns")
+    p.add_argument("--json", action="store_true", help="print the call tree as JSON")
+    p.add_argument("--width", type=int, default=70, help="characters of argument / result text per call")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="linewatch",
@@ -278,6 +437,29 @@ def build_parser() -> argparse.ArgumentParser:
     h.set_defaults(func=cmd_hook)
 
     sub.add_parser("doctor", help="check what works on this machine").set_defaults(func=cmd_doctor)
+
+    lg = sub.add_parser("lineage", help="record and show which agent called which, with what data")
+    lsub = lg.add_subparsers(dest="lineage_command", required=True)
+    lr = lsub.add_parser("run", help="run a script and record agent calls")
+    _add_pattern_args(lr)
+    _add_show_args(lr)
+    lr.add_argument("--window", action="store_true", help="show the call tree live in a new terminal window")
+    lr.add_argument("-q", "--quiet", action="store_true", help="don't print the tree at the end")
+    lr.add_argument("script", nargs=argparse.REMAINDER)
+    lr.set_defaults(func=cmd_lineage_run)
+    ls_ = lsub.add_parser("show", help="show the call tree of a recorded run")
+    ls_.add_argument("run", nargs="?", default="latest", help="run id (or a unique part of it); default: latest")
+    ls_.add_argument("--follow", action="store_true", help="keep updating while the run is in progress")
+    _add_show_args(ls_)
+    ls_.set_defaults(func=cmd_lineage_show)
+    ll = lsub.add_parser("list", help="list recorded runs")
+    ll.add_argument("--limit", type=int, default=20)
+    ll.set_defaults(func=cmd_lineage_list)
+    lw = lsub.add_parser("watch", help="record agent calls whenever Python runs in this environment (start-up hook)")
+    _add_pattern_args(lw)
+    lw.set_defaults(func=cmd_lineage_watch)
+    lsub.add_parser("unwatch", help="stop recording agent calls through the start-up hook").set_defaults(
+        func=cmd_lineage_unwatch)
     return p
 
 

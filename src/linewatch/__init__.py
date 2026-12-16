@@ -5,3 +5,10 @@ so this module must stay tiny and must not import anything heavy.
 """
 
 __version__ = "0.1.0"
+
+
+def agent(name=None):
+    """Decorator that marks a function as an agent call for ``linewatch lineage``."""
+    from .lineage import agent as _agent
+
+    return _agent(name)

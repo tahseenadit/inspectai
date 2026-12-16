@@ -32,6 +32,7 @@ On Python 3.12+ the tracer uses `sys.monitoring`: line events are switched on on
 | `linewatch view [--plain] [--all]` | Open the viewer in the current terminal. `--plain` prints one line per event (good for logs and SSH). `--all` replays old events. |
 | `linewatch run [-l FROM TO] script.py [args]` | Run a script with watching on, without the start-up hook. Useful when site-packages is read-only. |
 | `linewatch hook install/uninstall/status` | Manage the start-up hook by hand. |
+| `linewatch lineage run/show/list/watch/unwatch` | Record and show agent call lineage (see below). |
 | `linewatch doctor` | Show what works on this machine: tracing backend, hook, GPU, terminal. |
 
 Environment variables: `LINEWATCH_HOME` (data directory), `LINEWATCH_DISABLE=1` (turn the hook off for one run), `LINEWATCH_NO_WINDOW=1` (never open windows), `LINEWATCH_INTERVAL` (seconds between samples, default `0.1`), `LINEWATCH_TERMINAL` (terminal program to use on Linux).
@@ -55,10 +56,57 @@ Environment variables: `LINEWATCH_HOME` (data directory), `LINEWATCH_DISABLE=1` 
 * **New terminal windows** open with Windows Console, macOS Terminal.app, or the first terminal found on Linux (gnome-terminal, konsole, xfce4-terminal, kitty, alacritty, wezterm, foot, tilix, x-terminal-emulator, xterm). Over SSH or with no desktop, run `linewatch view` in a second terminal or tmux pane instead.
 * Watches are read when a process starts; adding a watch does not affect scripts that are already running.
 
+## Agent call lineage
+
+For agentic programs, `linewatch lineage` records **which agent called which, when, with what arguments, what it returned, how long it took and how much memory it added**, then shows it as a tree.
+
+```bash
+linewatch lineage run my_agents.py            # run and print the call tree at the end
+linewatch lineage run --window my_agents.py   # watch the tree grow live in a new terminal window
+linewatch lineage show                        # show the latest run again
+linewatch lineage show --timeline             # flat, time-ordered "A → B" list of calls and returns
+linewatch lineage show --full                 # every argument and result on its own line
+linewatch lineage show --json                 # nested JSON for other tools
+linewatch lineage list                        # earlier runs
+```
+
+![linewatch lineage tree](docs/lineage.png)
+
+Which functions count as agents:
+
+* By default, methods named `run`, `arun`, `invoke`, `ainvoke`, `step` or `__call__` on classes whose name ends in `Agent`.
+* Add your own with `-a PATTERN`, a glob on `Class.method` or `module.Class.method`, for example `-a "*Planner.plan" -a "tools.*"`. `--no-defaults` drops the default patterns.
+* Or mark functions in code; this costs nothing when recording is off:
+
+  ```python
+  import linewatch
+
+  @linewatch.agent("planner")
+  async def plan(goal): ...
+  ```
+
+An agent's name is its `name` attribute if it has one, otherwise its class name. Arguments and results are shortened with `reprlib` (`--max-len`, default 200 characters). The parent of each call is tracked with a context variable, so it stays right across `asyncio.gather`, tasks, threads and `ThreadPoolExecutor`.
+
+To record without changing how you start your program, use the start-up hook: `linewatch lineage watch -a PATTERN` records every Python process in the environment (only processes that actually call an agent leave a run file), and `linewatch lineage unwatch` turns it off.
+
+Try it on the included demo, an orchestrator that calls a researcher and a writer with mock data and no real model:
+
+```bash
+linewatch lineage run examples/agents_demo.py
+linewatch lineage run -a "*search_tool" examples/agents_demo.py --async
+```
+
+Lineage limits:
+
+* Memory and CPU per call are process-wide before/after differences, so calls that run at the same time share them.
+* Calls between processes or machines (subprocesses, remote agents over HTTP) appear as separate runs, not one tree.
+* On Python 3.10 and 3.11, pattern tracking uses `sys.setprofile`: async functions need the `@linewatch.agent` decorator, exceptions are recorded without their type, and every Python call pays a small cost while recording.
+
 ## Uninstalling
 
 ```bash
 linewatch clear --events --unhook
+linewatch lineage unwatch
 pip uninstall linewatch
 ```
 

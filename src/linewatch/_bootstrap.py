@@ -11,6 +11,13 @@ def _start() -> None:
     if os.environ.get("LINEWATCH_DISABLE"):
         return
     home = os.environ.get("LINEWATCH_HOME") or os.path.join(os.path.expanduser("~"), ".linewatch")
+    try:
+        if os.path.getsize(os.path.join(home, "agents.json")) > 0:
+            from .lineage import start_from_config
+
+            start_from_config()
+    except OSError:
+        pass
     path = os.path.join(home, "watches.json")
     try:
         if os.path.getsize(path) < 40:  # an empty watch list

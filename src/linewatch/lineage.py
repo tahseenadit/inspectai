@@ -1,0 +1,741 @@
+"""Record which agent calls which, with what data, and show it as a tree.
+
+An "agent call" is a call to any Python function or method you choose, either
+by pattern (``linewatch lineage run -a "*Agent.run" script.py``) or with the
+``@linewatch.agent`` decorator. For every call we record:
+
+* who called it (the enclosing agent call, tracked with a context variable so
+  it stays right across ``asyncio`` tasks, threads and thread pools),
+* its arguments and return value (or exception), shortened with ``reprlib``,
+* start time, duration, and process memory / CPU time before and after.
+
+Events are appended to ``~/.linewatch/runs/<run-id>.jsonl``, one run per process.
+"""
+
+from __future__ import annotations
+
+import contextvars
+import fnmatch
+import functools
+import inspect
+import itertools
+import json
+import os
+import reprlib
+import sys
+import threading
+import time
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from .registry import ensure_home, home
+
+DEFAULT_PATTERNS = [
+    "*Agent.run",
+    "*Agent.arun",
+    "*Agent.invoke",
+    "*Agent.ainvoke",
+    "*Agent.__call__",
+    "*Agent.step",
+]
+
+_current: contextvars.ContextVar[Optional[int]] = contextvars.ContextVar("linewatch_agent_call", default=None)
+_recorder: Optional["Recorder"] = None
+_decorated_codes: set = set()
+
+_CO_ASYNC = inspect.CO_COROUTINE | inspect.CO_GENERATOR | inspect.CO_ASYNC_GENERATOR | inspect.CO_ITERABLE_COROUTINE
+
+
+def runs_dir() -> str:
+    return os.path.join(home(), "runs")
+
+
+def agents_config_path() -> str:
+    return os.path.join(home(), "agents.json")
+
+
+# ---------------------------------------------------------------------------
+# formatting helpers
+
+
+def make_repr(max_len: int) -> reprlib.Repr:
+    r = reprlib.Repr()
+    r.maxstring = max_len
+    r.maxother = max_len
+    r.maxlist = r.maxtuple = r.maxset = r.maxdict = 8
+    r.maxlevel = 4
+    return r
+
+
+def safe_repr(value: Any, rep: reprlib.Repr) -> str:
+    try:
+        return rep.repr(value)
+    except Exception as exc:  # a broken __repr__ must not break the program
+        return f"<unrepresentable {type(value).__name__}: {exc!r}>"
+
+
+def agent_label(func_qualname: str, self_obj: Any = None) -> str:
+    if self_obj is not None:
+        name = getattr(self_obj, "name", None)
+        if isinstance(name, str) and name:
+            return name
+        return type(self_obj).__name__
+    return func_qualname
+
+
+def code_args(code: Any, local_vars: Dict[str, Any]) -> Dict[str, Any]:
+    n = code.co_argcount + code.co_kwonlyargcount
+    if code.co_flags & inspect.CO_VARARGS:
+        n += 1
+    if code.co_flags & inspect.CO_VARKEYWORDS:
+        n += 1
+    names = code.co_varnames[:n]
+    return {name: local_vars[name] for name in names if name in local_vars}
+
+
+# ---------------------------------------------------------------------------
+# recording
+
+
+class Recorder:
+    def __init__(self, patterns: Sequence[str] = (), max_len: int = 200, run_id: Optional[str] = None,
+                 measure: bool = True) -> None:
+        self.patterns = list(patterns)
+        self.rep = make_repr(max_len)
+        self.pid = os.getpid()
+        self.run_id = run_id or time.strftime("%Y%m%d-%H%M%S") + f"-{self.pid}-{os.urandom(2).hex()}"
+        ensure_home()
+        os.makedirs(runs_dir(), exist_ok=True)
+        self.path = os.path.join(runs_dir(), f"{self.run_id}.jsonl")
+        self._ids = itertools.count(1)
+        self._lock = threading.Lock()
+        self._open: Dict[Any, Tuple[int, Any, Dict[str, Any]]] = {}  # frame -> (call id, token, start info)
+        self._match_cache: Dict[Any, Optional[str]] = {}
+        self._proc = None
+        if measure:
+            try:
+                import psutil
+
+                self._proc = psutil.Process(self.pid)
+            except Exception:
+                self._proc = None
+        self.backend: Optional[str] = None
+        self._tool_id: Optional[int] = None
+        self._patched: List[Tuple[Any, str, Any]] = []
+        self._started_at = time.time()
+        self._header_written = False
+
+    def _write_header(self) -> None:
+        # Written lazily so processes that never call an agent leave no run file.
+        self._header_written = True
+        self.write({"type": "run", "run": self.run_id, "pid": self.pid, "argv": sys.argv[:12],
+                    "patterns": self.patterns, "t": self._started_at})
+
+    # ----- output -----
+
+    def write(self, event: Dict[str, Any]) -> None:
+        data = (json.dumps(event, separators=(",", ":"), default=str) + "\n").encode("utf-8")
+        with self._lock:
+            fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+            try:
+                os.write(fd, data)
+            finally:
+                os.close(fd)
+
+    def _usage(self) -> Dict[str, Any]:
+        if self._proc is None:
+            return {}
+        try:
+            mem = self._proc.memory_info().rss
+            cpu = self._proc.cpu_times()
+            return {"rss": mem, "cpu_time": cpu.user + cpu.system}
+        except Exception:
+            return {}
+
+    # ----- call start / end, shared by every backend -----
+
+    def start_call(self, agent: str, fn: str, args: Dict[str, Any]) -> Tuple[int, Any, Dict[str, Any]]:
+        if not self._header_written:
+            self._write_header()
+        call_id = next(self._ids)
+        parent = _current.get()
+        token = _current.set(call_id)
+        info = {"t0": time.perf_counter(), **self._usage()}
+        task = None
+        try:
+            import asyncio
+
+            current_task = asyncio.current_task() if _loop_running() else None
+            task = current_task.get_name() if current_task is not None else None
+        except Exception:
+            task = None
+        self.write({
+            "type": "call", "id": call_id, "parent": parent, "agent": agent, "fn": fn,
+            "args": {k: safe_repr(v, self.rep) for k, v in args.items()},
+            "t": time.time(), "thread": threading.current_thread().name, "task": task,
+            "pid": self.pid, "rss": info.get("rss"),
+        })
+        return call_id, token, info
+
+    def end_call(self, call_id: int, token: Any, info: Dict[str, Any], result: Any = None,
+                 error: Optional[BaseException] = None, parent: Optional[int] = None) -> None:
+        try:
+            _current.reset(token)
+        except (ValueError, RuntimeError):
+            _current.set(parent)  # ended in another context (e.g. a cancelled task)
+        usage = self._usage()
+        event: Dict[str, Any] = {
+            "type": "return", "id": call_id, "t": time.time(),
+            "duration": time.perf_counter() - info["t0"],
+        }
+        if isinstance(error, _UnwoundByException):
+            event["error"] = "raised an exception (its type is only recorded on Python 3.12+)"
+        elif error is not None:
+            event["error"] = f"{type(error).__name__}: {safe_repr(str(error), self.rep)}"
+        else:
+            event["result"] = safe_repr(result, self.rep)
+        if "rss" in usage and "rss" in info:
+            event["rss"] = usage["rss"]
+            event["rss_delta"] = usage["rss"] - info["rss"]
+        if "cpu_time" in usage and "cpu_time" in info:
+            event["cpu_time"] = round(usage["cpu_time"] - info["cpu_time"], 4)
+        self.write(event)
+
+    # ----- pattern matching -----
+
+    def match(self, code: Any, frame: Any) -> Optional[str]:
+        try:
+            return self._match_cache[code]
+        except KeyError:
+            pass
+        result = None
+        if code not in _decorated_codes and self.patterns:
+            qual = _qualname(code, frame)
+            module = frame.f_globals.get("__name__", "")
+            full = f"{module}.{qual}" if module else qual
+            for pat in self.patterns:
+                if fnmatch.fnmatchcase(qual, pat) or fnmatch.fnmatchcase(full, pat):
+                    result = full
+                    break
+        self._match_cache[code] = result
+        return result
+
+    def _begin_frame(self, frame: Any, fn: str) -> None:
+        code = frame.f_code
+        local_vars = frame.f_locals
+        args = code_args(code, local_vars)
+        self_obj = args.pop("self", None)
+        args.pop("cls", None)
+        label = agent_label(_qualname(code, frame), self_obj)
+        parent = _current.get()
+        call_id, token, info = self.start_call(label, fn, args)
+        info["parent"] = parent
+        self._open[frame] = (call_id, token, info)
+
+    def _finish_frame(self, frame: Any, result: Any = None, error: Optional[BaseException] = None) -> None:
+        entry = self._open.pop(frame, None)
+        if entry is None:
+            return
+        call_id, token, info = entry
+        self.end_call(call_id, token, info, result=result, error=error, parent=info.get("parent"))
+
+    # ----- install -----
+
+    def start(self) -> str:
+        global _recorder
+        _recorder = self
+        self._started_at = time.time()
+        self._patch_threads()
+        if self.patterns:
+            if hasattr(sys, "monitoring") and self._start_monitoring():
+                self.backend = "monitoring"
+            else:
+                self._start_profile()
+                self.backend = "setprofile"
+        else:
+            self.backend = "decorator-only"
+        return self.backend
+
+    def stop(self) -> None:
+        global _recorder
+        if self.backend == "monitoring" and self._tool_id is not None:
+            mon = sys.monitoring
+            mon.set_events(self._tool_id, 0)
+            for code in [c for c, m in self._match_cache.items() if m]:
+                try:
+                    mon.set_local_events(self._tool_id, code, 0)
+                except Exception:
+                    pass
+            for ev in (mon.events.PY_START, mon.events.PY_RETURN, mon.events.PY_UNWIND):
+                mon.register_callback(self._tool_id, ev, None)
+            mon.free_tool_id(self._tool_id)
+            self._tool_id = None
+        elif self.backend == "setprofile":
+            sys.setprofile(None)
+            threading.setprofile(None)  # type: ignore[arg-type]
+        # Close calls still open (program exiting inside an agent).
+        for frame in list(self._open):
+            call_id, token, info = self._open.pop(frame)
+            self.write({"type": "return", "id": call_id, "t": time.time(),
+                        "duration": time.perf_counter() - info["t0"], "error": "unfinished at exit"})
+        for owner, attr, original in reversed(self._patched):
+            setattr(owner, attr, original)
+        self._patched.clear()
+        if _recorder is self:
+            _recorder = None
+        self.backend = None
+
+    def _start_monitoring(self) -> bool:
+        mon = sys.monitoring
+        tool_id = None
+        for candidate in (4, 3, 5, mon.PROFILER_ID):
+            try:
+                mon.use_tool_id(candidate, "linewatch-lineage")
+                tool_id = candidate
+                break
+            except ValueError:
+                continue
+        if tool_id is None:
+            return False
+        self._tool_id = tool_id
+        ev = mon.events
+        DISABLE = mon.DISABLE
+        getframe = sys._getframe
+
+        def py_start(code, offset):
+            frame = getframe(1)
+            fn = self.match(code, frame)
+            if fn is None:
+                return DISABLE
+            mon.set_local_events(tool_id, code, ev.PY_RETURN)
+            try:
+                self._begin_frame(frame, fn)
+            except Exception:
+                pass
+            return None
+
+        def py_return(code, offset, retval):
+            if not self._match_cache.get(code):
+                return DISABLE
+            try:
+                self._finish_frame(getframe(1), result=retval)
+            except Exception:
+                pass
+            return None
+
+        def py_unwind(code, offset, exc):
+            if self._match_cache.get(code):
+                try:
+                    self._finish_frame(getframe(1), error=exc)
+                except Exception:
+                    pass
+
+        mon.register_callback(tool_id, ev.PY_START, py_start)
+        mon.register_callback(tool_id, ev.PY_RETURN, py_return)
+        mon.register_callback(tool_id, ev.PY_UNWIND, py_unwind)
+        mon.set_events(tool_id, ev.PY_START | ev.PY_UNWIND)
+        return True
+
+    def _start_profile(self) -> None:
+        """Python 3.10/3.11 fallback. Tracks plain functions; async ones need @linewatch.agent."""
+
+        def profiler(frame, event, arg):
+            if event == "call":
+                code = frame.f_code
+                if code.co_flags & _CO_ASYNC:
+                    return
+                fn = self.match(code, frame)
+                if fn is not None:
+                    self._begin_frame(frame, fn)
+            elif event == "return" and frame in self._open:
+                # The profiler can't see exceptions; a frame that stopped anywhere
+                # but a return instruction is being unwound by one.
+                if _stopped_at_return(frame):
+                    self._finish_frame(frame, result=arg)
+                else:
+                    self._finish_frame(frame, error=_UnwoundByException("raised an exception"))
+
+        threading.setprofile(profiler)
+        sys.setprofile(profiler)
+
+    def _patch_threads(self) -> None:
+        """Carry the current agent call into threads and thread pools as their parent."""
+        import concurrent.futures
+
+        original_start = threading.Thread.start
+        # _bootstrap_inner wraps run(), so this also covers Thread subclasses that override run().
+        inner_name = "_bootstrap_inner" if hasattr(threading.Thread, "_bootstrap_inner") else "run"
+        original_inner = getattr(threading.Thread, inner_name)
+
+        def start(thread_self, *a, **kw):
+            thread_self._linewatch_ctx = contextvars.copy_context()
+            return original_start(thread_self, *a, **kw)
+
+        def inner(thread_self, *a, **kw):
+            ctx = getattr(thread_self, "_linewatch_ctx", None)
+            if ctx is None:
+                return original_inner(thread_self, *a, **kw)
+            return ctx.run(original_inner, thread_self, *a, **kw)
+
+        original_submit = concurrent.futures.ThreadPoolExecutor.submit
+
+        def submit(pool_self, fn, /, *args, **kwargs):
+            ctx = contextvars.copy_context()
+            return original_submit(pool_self, ctx.run, fn, *args, **kwargs)
+
+        for owner, attr, new, old in (
+            (threading.Thread, "start", start, original_start),
+            (threading.Thread, inner_name, inner, original_inner),
+            (concurrent.futures.ThreadPoolExecutor, "submit", submit, original_submit),
+        ):
+            setattr(owner, attr, new)
+            self._patched.append((owner, attr, old))
+
+
+class _UnwoundByException(Exception):
+    pass
+
+
+_RETURN_OPS = None
+
+
+def _stopped_at_return(frame: Any) -> bool:
+    global _RETURN_OPS
+    import dis
+
+    if _RETURN_OPS is None:
+        _RETURN_OPS = {dis.opmap[n] for n in ("RETURN_VALUE", "RETURN_CONST") if n in dis.opmap}
+    try:
+        return frame.f_code.co_code[frame.f_lasti] in _RETURN_OPS
+    except (IndexError, AttributeError):
+        return True
+
+
+def _qualname(code: Any, frame: Any) -> str:
+    qual = getattr(code, "co_qualname", None)  # Python 3.11+
+    if qual:
+        return qual
+    owner = frame.f_locals.get("self") if code.co_argcount else None
+    if owner is not None:
+        return f"{type(owner).__name__}.{code.co_name}"
+    cls = frame.f_locals.get("cls") if code.co_argcount else None
+    if isinstance(cls, type):
+        return f"{cls.__name__}.{code.co_name}"
+    return code.co_name
+
+
+def _loop_running() -> bool:
+    try:
+        import asyncio
+
+        asyncio.get_running_loop()
+        return True
+    except RuntimeError:
+        return False
+
+
+def active() -> Optional[Recorder]:
+    return _recorder
+
+
+# ---------------------------------------------------------------------------
+# decorator
+
+
+def agent(name: Optional[str] = None) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Mark a function or method as an agent call. Costs nothing unless recording is on.
+
+        @linewatch.agent()
+        def run(self, task): ...
+
+        @linewatch.agent("planner")
+        async def plan(goal): ...
+    """
+
+    def decorate(func: Callable[..., Any]) -> Callable[..., Any]:
+        code = getattr(func, "__code__", None)
+        if code is not None:
+            _decorated_codes.add(code)
+        fn_name = f"{func.__module__}.{func.__qualname__}"
+        sig = inspect.signature(func)
+
+        def describe(args: tuple, kwargs: dict) -> Tuple[str, Dict[str, Any]]:
+            try:
+                bound = sig.bind_partial(*args, **kwargs)
+                values = dict(bound.arguments)
+            except TypeError:
+                values = {"args": args, "kwargs": kwargs}
+            self_obj = values.pop("self", None)
+            values.pop("cls", None)
+            return name or agent_label(func.__qualname__, self_obj), values
+
+        if inspect.iscoroutinefunction(func):
+
+            @functools.wraps(func)
+            async def async_wrapper(*args, **kwargs):
+                rec = _recorder
+                if rec is None:
+                    return await func(*args, **kwargs)
+                label, values = describe(args, kwargs)
+                parent = _current.get()
+                call_id, token, info = rec.start_call(label, fn_name, values)
+                try:
+                    result = await func(*args, **kwargs)
+                except BaseException as exc:
+                    rec.end_call(call_id, token, info, error=exc, parent=parent)
+                    raise
+                rec.end_call(call_id, token, info, result=result, parent=parent)
+                return result
+
+            return async_wrapper
+
+        @functools.wraps(func)
+        def wrapper(*args, **kwargs):
+            rec = _recorder
+            if rec is None:
+                return func(*args, **kwargs)
+            label, values = describe(args, kwargs)
+            parent = _current.get()
+            call_id, token, info = rec.start_call(label, fn_name, values)
+            try:
+                result = func(*args, **kwargs)
+            except BaseException as exc:
+                rec.end_call(call_id, token, info, error=exc, parent=parent)
+                raise
+            rec.end_call(call_id, token, info, result=result, parent=parent)
+            return result
+
+        return wrapper
+
+    return decorate
+
+
+# ---------------------------------------------------------------------------
+# reading runs back
+
+
+class Call:
+    def __init__(self, event: Dict[str, Any]) -> None:
+        self.id: int = event["id"]
+        self.parent: Optional[int] = event.get("parent")
+        self.agent: str = event.get("agent", "?")
+        self.fn: str = event.get("fn", "?")
+        self.args: Dict[str, str] = event.get("args") or {}
+        self.t: float = event.get("t", 0.0)
+        self.thread: Optional[str] = event.get("thread")
+        self.task: Optional[str] = event.get("task")
+        self.rss: Optional[int] = event.get("rss")
+        self.end: Optional[Dict[str, Any]] = None
+        self.children: List["Call"] = []
+
+    @property
+    def finished(self) -> bool:
+        return self.end is not None
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {
+            "id": self.id, "agent": self.agent, "fn": self.fn, "args": self.args, "start": self.t,
+            "thread": self.thread, "task": self.task,
+        }
+        if self.end:
+            for key in ("duration", "result", "error", "rss_delta", "cpu_time"):
+                if key in self.end:
+                    out[key] = self.end[key]
+        out["calls"] = [c.to_dict() for c in self.children]
+        return out
+
+
+class Run:
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self.info: Dict[str, Any] = {}
+        self.calls: Dict[int, Call] = {}
+        self.roots: List[Call] = []
+        self._pos = 0
+        self.refresh()
+
+    @property
+    def id(self) -> str:
+        return os.path.splitext(os.path.basename(self.path))[0]
+
+    def refresh(self) -> bool:
+        """Read events appended since the last call. Returns True if anything changed."""
+        changed = False
+        try:
+            with open(self.path, "r", encoding="utf-8", errors="replace") as fh:
+                fh.seek(self._pos)
+                data = fh.read()
+        except OSError:
+            return False
+        if not data:
+            return False
+        complete, _, _rest = data.rpartition("\n")
+        if not complete and not data.endswith("\n"):
+            return False
+        self._pos += len((complete + "\n").encode("utf-8"))
+        for line in complete.splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            changed = True
+            kind = event.get("type")
+            if kind == "run":
+                self.info = event
+            elif kind == "call":
+                call = Call(event)
+                self.calls[call.id] = call
+                parent = self.calls.get(call.parent) if call.parent is not None else None
+                (parent.children if parent else self.roots).append(call)
+            elif kind == "return":
+                call = self.calls.get(event.get("id"))
+                if call is not None:
+                    call.end = event
+        return changed
+
+    @property
+    def start(self) -> float:
+        return self.info.get("t") or (self.roots[0].t if self.roots else 0.0)
+
+
+def list_runs() -> List[str]:
+    try:
+        names = [n for n in os.listdir(runs_dir()) if n.endswith(".jsonl")]
+    except OSError:
+        return []
+    paths = [os.path.join(runs_dir(), n) for n in names]
+    return sorted(paths, key=os.path.getmtime)
+
+
+def find_run(ref: Optional[str]) -> Optional[str]:
+    if ref and os.path.isfile(ref):
+        return ref
+    runs = list_runs()
+    if not runs:
+        return None
+    if not ref or ref == "latest":
+        return runs[-1]
+    matches = [p for p in runs if os.path.basename(p).startswith(ref) or ref in os.path.basename(p)]
+    return matches[-1] if matches else None
+
+
+# ---------------------------------------------------------------------------
+# rendering
+
+
+def _fmt_args(args: Dict[str, str], width: int) -> str:
+    text = ", ".join(f"{k}={v}" for k, v in args.items())
+    return text if len(text) <= width else text[: width - 1] + "…"
+
+
+def _clip(text: str, width: int) -> str:
+    return text if len(text) <= width else text[: width - 1] + "…"
+
+
+def build_tree(run: Run, full: bool = False, width: int = 70) -> Any:
+    from rich.text import Text
+    from rich.tree import Tree
+
+    from .viewer import fmt_bytes, fmt_seconds
+
+    info = run.info
+    title = Text()
+    title.append("agent calls", style="bold cyan")
+    title.append(f"  run {run.id}", style="dim")
+    if info.get("argv"):
+        title.append(f"  {' '.join(info['argv'])}", style="dim")
+    root = Tree(title)
+
+    def add(node: Any, call: Call) -> None:
+        line = Text()
+        offset = call.t - run.start if run.start else 0.0
+        line.append(f"+{offset:7.3f}s ", style="dim")
+        line.append(call.agent, style="bold magenta" if call.parent is None else "bold")
+        short_fn = call.fn.rsplit(".", 2)
+        line.append(f" {'.'.join(short_fn[-2:]) if len(short_fn) > 1 else call.fn}", style="dim")
+        if not full:
+            line.append(f"({_fmt_args(call.args, width)})")
+        end = call.end
+        if end is None:
+            line.append("  running…", style="yellow")
+        else:
+            if "error" in end:
+                line.append(f"  ✗ {_clip(end['error'], width)}", style="red")
+            elif not full:
+                line.append(f"  → {_clip(end.get('result', ''), width)}", style="green")
+            line.append(f"  {fmt_seconds(end.get('duration'))}", style="cyan")
+            if end.get("rss_delta") is not None:
+                line.append(f"  mem {fmt_bytes(end['rss_delta'], signed=True)}", style="dim")
+            if end.get("cpu_time") is not None:
+                line.append(f"  cpu {end['cpu_time']:.2f}s", style="dim")
+        where = call.task or (call.thread if call.thread and call.thread != "MainThread" else None)
+        if where:
+            line.append(f"  [{where}]", style="dim")
+        child = node.add(line)
+        if full:
+            for k, v in call.args.items():
+                child.add(Text(f"arg {k} = {v}", style="dim"))
+            if end is not None and "result" in end:
+                child.add(Text(f"result = {end['result']}", style="green"))
+        for c in call.children:
+            add(child, c)
+
+    for call in run.roots:
+        add(root, call)
+    if not run.roots:
+        root.add(Text("no agent calls recorded yet", style="dim"))
+    return root
+
+
+def timeline_lines(run: Run) -> List[str]:
+    """Flat, time-ordered list of every call and return (``--timeline``)."""
+    events: List[Tuple[float, str]] = []
+    for call in run.calls.values():
+        parent = run.calls.get(call.parent) if call.parent else None
+        caller = parent.agent if parent else "(top level)"
+        events.append((call.t, f"{caller} → {call.agent}  {_fmt_args(call.args, 90)}"))
+        if call.end:
+            outcome = call.end.get("error") or f"returned {_clip(call.end.get('result', ''), 70)}"
+            events.append((call.end.get("t", call.t), f"{call.agent} → {caller}  {outcome}"))
+    events.sort(key=lambda e: e[0])
+    start = run.start
+    return [f"+{t - start:8.3f}s  {text}" for t, text in events]
+
+
+# ---------------------------------------------------------------------------
+# hook support
+
+
+def load_agent_config() -> Optional[Dict[str, Any]]:
+    try:
+        with open(agents_config_path(), "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    return data if data.get("patterns") else None
+
+
+def save_agent_config(patterns: Sequence[str], max_len: int = 200) -> None:
+    ensure_home()
+    with open(agents_config_path(), "w", encoding="utf-8") as fh:
+        json.dump({"patterns": list(patterns), "max_len": max_len}, fh, indent=2)
+
+
+def clear_agent_config() -> bool:
+    try:
+        os.unlink(agents_config_path())
+        return True
+    except OSError:
+        return False
+
+
+def start_from_config() -> Optional[Recorder]:
+    """Called by the start-up hook when ``linewatch lineage watch`` is on."""
+    config = load_agent_config()
+    if not config or _recorder is not None:
+        return None
+    rec = Recorder(config["patterns"], max_len=int(config.get("max_len", 200)))
+    rec.start()
+    import atexit
+
+    atexit.register(rec.stop)
+    return rec
