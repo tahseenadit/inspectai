@@ -73,6 +73,22 @@ def make_repr(max_len: int) -> reprlib.Repr:
     return r
 
 
+def _friendly(value: Any) -> Any:
+    """Show model responses from the Anthropic and OpenAI SDKs as their text, not their full repr."""
+    try:
+        name = type(value).__name__
+        if name in ("Message", "BetaMessage", "ParsedMessage", "ParsedBetaMessage"):
+            text = "".join(getattr(b, "text", "") for b in value.content if getattr(b, "type", "") == "text")
+            return f"[{value.stop_reason}] {text}" if value.stop_reason not in (None, "end_turn") else text
+        if name in ("Response", "ParsedResponse") and hasattr(value, "output_text"):
+            return value.output_text
+        if name in ("ChatCompletion", "ParsedChatCompletion") and value.choices:
+            return value.choices[0].message.content
+    except Exception:
+        pass
+    return value
+
+
 def safe_repr(value: Any, rep: reprlib.Repr) -> str:
     try:
         return rep.repr(value)
@@ -121,6 +137,8 @@ class Recorder:
         self._lock = threading.Lock()
         self._new_run(run_id)
         self._match_cache: Dict[Any, Optional[str]] = {}
+        self._labels: Dict[Any, str] = {}
+        self._explicit: Dict[int, Tuple[Any, Dict[str, Any]]] = {}
         self.backend: Optional[str] = None
         self._tool_id: Optional[int] = None
         self._patched: List[Tuple[Any, str, Any]] = []
@@ -223,20 +241,22 @@ class Recorder:
     def end_call(self, call_id: int, token: Any, info: Dict[str, Any], result: Any = None,
                  error: Optional[BaseException] = None, parent: Optional[int] = None,
                  raw_result: bool = False) -> None:
-        try:
-            _current.reset(token)
-        except (ValueError, RuntimeError):
-            _current.set(parent)  # ended in another context (e.g. a cancelled task)
+        if token is not _NoToken:
+            try:
+                _current.reset(token)
+            except (ValueError, RuntimeError):
+                _current.set(parent)  # ended in another context (e.g. a cancelled task)
         payload = info.get("payload")
         if payload is not None:
             if error is not None:
                 payload.end(info["pentry"], error=f"{type(error).__name__}: {error}")
             else:
                 payload.end(info["pentry"], result=result)
-            try:
-                _payload_parent.reset(info["ptoken"])
-            except (ValueError, RuntimeError):
-                _payload_parent.set(None)
+            if info.get("ptoken") is not None:
+                try:
+                    _payload_parent.reset(info["ptoken"])
+                except (ValueError, RuntimeError):
+                    _payload_parent.set(None)
         if not self.files:
             return
         usage = self._usage()
@@ -246,10 +266,14 @@ class Recorder:
         }
         if isinstance(error, _UnwoundByException):
             event["error"] = "raised an exception (its type is only recorded on Python 3.12+)"
+        elif isinstance(error, _ExplicitError):
+            event["error"] = _clip(str(error), self.max_len)
         elif error is not None:
             event["error"] = f"{type(error).__name__}: {safe_repr(str(error), self.rep)}"
         else:
-            event["result"] = _clip(str(result), self.max_len) if raw_result else safe_repr(result, self.rep)
+            event["result"] = _clip(str(result), self.max_len) if raw_result else safe_repr(_friendly(result), self.rep)
+        if "late_args" in info:
+            event["args"] = info["late_args"]
         if "rss" in usage and "rss" in info:
             event["rss"] = usage["rss"]
             event["rss_delta"] = usage["rss"] - info["rss"]
@@ -270,8 +294,12 @@ class Recorder:
             module = frame.f_globals.get("__name__", "")
             full = f"{module}.{qual}" if module else qual
             for pat in self.patterns:
-                if fnmatch.fnmatchcase(qual, pat) or fnmatch.fnmatchcase(full, pat):
+                # "PATTERN=label" shows matching calls under that name
+                glob, _, label = pat.partition("=")
+                if fnmatch.fnmatchcase(qual, glob) or fnmatch.fnmatchcase(full, glob):
                     result = full
+                    if label:
+                        self._labels[code] = label
                     break
         self._match_cache[code] = result
         return result
@@ -282,7 +310,9 @@ class Recorder:
         args = code_args(code, local_vars)
         self_obj = args.pop("self", None)
         args.pop("cls", None)
-        label = agent_label(_qualname(code, frame), self_obj)
+        # Drop "argument not given" sentinels (SDK methods have dozens of optional keyword arguments).
+        args = {k: v for k, v in args.items() if type(v).__name__ not in _SENTINELS}
+        label = self._labels.get(code) or agent_label(_qualname(code, frame), self_obj)
         parent = _current.get()
         started = self.start_call(label, fn, args)
         if started is None:
@@ -290,6 +320,54 @@ class Recorder:
         call_id, token, info = started
         info["parent"] = parent
         self._open[frame] = (call_id, token, info)
+
+    # ----- explicit API, for integrations that see events rather than Python calls -----
+
+    def begin(self, agent: str, fn: str, args: Dict[str, Any], parent: Optional[int] = None) -> Optional[int]:
+        """Record the start of a call whose parent is given explicitly (None: the current call).
+
+        Used for agents that run outside Python's call stack: Claude Code subagents seen through
+        hooks, OpenAI Agents SDK spans, Codex events. Returns a call id for :meth:`finish`.
+        The caller's context is left unchanged.
+        """
+        ctx = contextvars.copy_context()
+        started = ctx.run(self._begin_in, agent, fn, args, parent)
+        if started is None:
+            return None
+        call_id, _token, info = started
+        info.pop("ptoken", None)
+        with self._lock:
+            self._explicit[call_id] = (None, info)
+        return call_id
+
+    def _begin_in(self, agent: str, fn: str, args: Dict[str, Any], parent: Optional[int]) -> Any:
+        # Runs in a copied context, so setting the parent here never leaks to the caller.
+        if parent is not None:
+            _current.set(parent)
+            payload_parent = self._explicit.get(parent, (None, {}))[1].get("pentry")
+            if payload_parent:
+                _payload_parent.set(payload_parent)
+        return self.start_call(agent, fn, args)
+
+    def finish(self, call_id: Optional[int], result: Any = None, error: Any = None,
+               args: Optional[Dict[str, Any]] = None) -> None:
+        """End a call from :meth:`begin`. ``args`` replaces its arguments if they were only known at the end."""
+        if call_id is None:
+            return
+        with self._lock:
+            entry = self._explicit.pop(call_id, None)
+        if entry is None:
+            return
+        _, info = entry
+        if args:
+            info["late_args"] = {k: safe_repr(v, self.rep) for k, v in args.items()}
+            payload = info.get("payload")
+            if payload is not None:
+                payload.set_input(info["pentry"], ", ".join(f"{k}={v}" for k, v in info["late_args"].items()))
+        info.setdefault("ptoken", None)
+        err = error if (error is None or isinstance(error, BaseException)) else _ExplicitError(str(error))
+        self.end_call(call_id, _NoToken, info, result=result, error=err,
+                      raw_result=isinstance(result, str))
 
     def _finish_frame(self, frame: Any, result: Any = None, error: Optional[BaseException] = None) -> None:
         entry = self._open.pop(frame, None)
@@ -344,8 +422,8 @@ class Recorder:
             call_id, token, info = self._open.pop(frame)
             self.write({"type": "return", "run": self.run_id, "id": call_id, "t": time.time(),
                         "duration": time.perf_counter() - info["t0"], "error": "unfinished at exit"})
-        for owner, attr, original in reversed(self._patched):
-            setattr(owner, attr, original)
+        if self._patched:
+            _thread_patches_release()
         self._patched.clear()
         if _recorder is self:
             _recorder = None
@@ -425,9 +503,28 @@ class Recorder:
         sys.setprofile(profiler)
 
     def _patch_threads(self) -> None:
-        """Carry the current agent call into threads and thread pools as their parent."""
-        import concurrent.futures
+        _thread_patches_acquire()
+        self._patched.append((None, "threads", None))
 
+
+_patch_lock = threading.Lock()
+_patch_users = 0
+_patch_originals: List[Tuple[Any, str, Any]] = []
+
+
+def _thread_patches_acquire() -> None:
+    """Carry the current agent call into threads and thread pools as their parent.
+
+    Reference counted, so several recorders (e.g. one from `lineage run` and one
+    from an integration) never wrap the same methods twice.
+    """
+    global _patch_users
+    import concurrent.futures
+
+    with _patch_lock:
+        _patch_users += 1
+        if _patch_users > 1:
+            return
         original_start = threading.Thread.start
         # _bootstrap_inner wraps run(), so this also covers Thread subclasses that override run().
         inner_name = "_bootstrap_inner" if hasattr(threading.Thread, "_bootstrap_inner") else "run"
@@ -441,6 +538,7 @@ class Recorder:
             ctx = getattr(thread_self, "_inspectai_ctx", None)
             if ctx is None:
                 return original_inner(thread_self, *a, **kw)
+            thread_self._inspectai_ctx = None
             return ctx.run(original_inner, thread_self, *a, **kw)
 
         original_submit = concurrent.futures.ThreadPoolExecutor.submit
@@ -449,17 +547,41 @@ class Recorder:
             ctx = contextvars.copy_context()
             return original_submit(pool_self, ctx.run, fn, *args, **kwargs)
 
-        for owner, attr, new, old in (
-            (threading.Thread, "start", start, original_start),
-            (threading.Thread, inner_name, inner, original_inner),
-            (concurrent.futures.ThreadPoolExecutor, "submit", submit, original_submit),
+        for owner, attr, new in (
+            (threading.Thread, "start", start),
+            (threading.Thread, inner_name, inner),
+            (concurrent.futures.ThreadPoolExecutor, "submit", submit),
         ):
+            _patch_originals.append((owner, attr, getattr(owner, attr)))
             setattr(owner, attr, new)
-            self._patched.append((owner, attr, old))
+
+
+def _thread_patches_release() -> None:
+    global _patch_users
+    with _patch_lock:
+        if _patch_users == 0:
+            return
+        _patch_users -= 1
+        if _patch_users == 0:
+            for owner, attr, original in reversed(_patch_originals):
+                setattr(owner, attr, original)
+            _patch_originals.clear()
 
 
 class _UnwoundByException(Exception):
     pass
+
+
+class _ExplicitError(Exception):
+    pass
+
+
+class _NoTokenType:
+    pass
+
+
+_NoToken = _NoTokenType()
+_SENTINELS = {"NotGiven", "Omit", "_Missing", "Missing", "NotGivenOr"}
 
 
 _RETURN_OPS = None
@@ -717,6 +839,8 @@ class Run:
                 call = self.calls.get(event.get("id"))
                 if call is not None:
                     call.end = event
+                    if event.get("args"):
+                        call.args = event["args"]
         return changed
 
     @property
@@ -769,6 +893,8 @@ class Trace:
                     call = self.calls.get(f"{event.get('run', '')}:{event.get('id')}")
                     if call is not None:
                         call.end = event
+                        if event.get("args"):
+                            call.args = event["args"]
                         changed = True
                 elif needle in line:
                     try:
@@ -991,4 +1117,19 @@ def start_from_config() -> Optional[Recorder]:
     import atexit
 
     atexit.register(rec.stop)
+    return rec
+
+
+def ensure_recorder(**kwargs: Any) -> Recorder:
+    """The active recorder, or a new one (files on, no patterns) for integrations used without `lineage run`."""
+    rec = _recorder
+    if rec is None:
+        import atexit
+
+        rec = Recorder(kwargs.pop("patterns", []), **kwargs)
+        rec.start()
+        atexit.register(rec.stop)
+        atexit.register(lambda: sys.stderr.write(
+            f"inspectai: agent calls recorded; see them with: inspectai lineage show {rec.run_id}\n")
+            if rec._header_written else None)
     return rec

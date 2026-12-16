@@ -103,6 +103,12 @@ class Payload:
             else:
                 entry[OUT] = preview(result)
 
+    def set_input(self, entry_id: str, data: Any) -> None:
+        with self._lock:
+            entry = self.entries.get(entry_id)
+            if entry is not None:
+                entry[IN] = preview(data)
+
     def merge(self, other: "Payload") -> None:
         """Add entries another agent sent back (ids we already have keep their finished version)."""
         if other is None or other.trace != self.trace:

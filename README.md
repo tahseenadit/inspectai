@@ -151,6 +151,108 @@ Lineage limits:
 * The 4 KB cap means very large workflows lose detail: previews first, then the oldest finished leaf entries.
 * On Python 3.10 and 3.11, pattern tracking uses `sys.setprofile`: async functions need the `@inspectai.agent` decorator, exceptions are recorded without their type, and every Python call pays a small cost while recording.
 
+## Testing with real agents
+
+The examples in [`examples/real_agents/`](examples/real_agents) are real multi-agent programs. Each shows the agent tree with inspectai. They need an account with the model provider; everything else is copy and paste. The test suite runs the same examples offline against fake models, so you can check your setup without spending tokens: `pytest tests/test_real_agents.py`.
+
+What inspectai can see depends on where the agents run:
+
+| Agents | Where they run | How inspectai sees them |
+| --- | --- | --- |
+| Your own Python agents calling the Claude API or the OpenAI API | Your Python process | Automatically, by tracing the agent functions and the SDK's `create` calls |
+| Claude Agent SDK (Claude Code) subagents and tools | Inside the Claude Code process | Through the SDK's hooks: `lineage_hooks()` |
+| OpenAI Agents SDK agents, tools and handoffs | Your Python process | Through the SDK's tracing: `openai_agents.install()` |
+| OpenAI Codex CLI | Its own program | Through its `codex exec --json` events: `run_codex()` |
+| Agents behind HTTP services (any language) | Other processes or machines | The lineage record that travels with the request (see [above](#trace-a-mock-request-through-a-running-system)) |
+
+### Claude API (Anthropic Python SDK)
+
+[`claude_api_agents.py`](examples/real_agents/claude_api_agents.py): an orchestrator calls a researcher twice and then a writer. Each agent makes a real call to Claude (`claude-opus-5-5`).
+
+```bash
+pip install "inspectai[claude]"
+ant auth login                      # or: export ANTHROPIC_API_KEY=...
+cd examples/real_agents
+inspectai lineage run -a "*Messages.create=claude call" claude_api_agents.py
+```
+
+`-a "*Messages.create=claude call"` also records every request to Claude, with its model, prompt and answer, under the agent that made it. `=claude call` sets the name shown in the tree. Without it, you see only the agents.
+
+```
+agent calls  run 20261216-225558-1859-a692  claude_api_agents.py
+└── +  0.000s orchestrator OrchestratorAgent.run(goal='Brief on battery storage', topics=[…])  → 'Battery storage …'  14.2 s
+    ├── +  0.000s researcher ResearchAgent.run(topic='lithium-ion cost trends')  → '- Pack prices fell …'  4.1 s
+    │   └── +  0.001s claude call Messages.create(max_tokens=16000, messages=[{'content': 'Key facts about: …)  → '- Pack prices fell …'  4.1 s
+    ├── +  4.100s researcher ResearchAgent.run(topic='grid-scale storage')  → '- …'  3.9 s
+    │   └── +  4.101s claude call Messages.create(…)  → '- …'  3.9 s
+    └── +  8.000s writer WriterAgent.run(notes=[…], audience='investors')  → 'Battery storage …'  6.2 s
+        └── +  8.001s claude call Messages.create(…)  → 'Battery storage …'  6.2 s
+```
+
+The same works for the OpenAI Python SDK: `-a "*Completions.create=gpt call" -a "*Responses.create=gpt call"`.
+
+### Claude Agent SDK (Claude Code subagents)
+
+[`claude_agent_sdk_agents.py`](examples/real_agents/claude_agent_sdk_agents.py): one agent delegates to a `researcher` subagent and a `writer` subagent. Subagents and tools run inside Claude Code, so pass inspectai's hooks to the SDK:
+
+```python
+from inspectai.integrations.claude_agent_sdk import lineage_hooks
+
+options = ClaudeAgentOptions(agents={...}, hooks=lineage_hooks(name="orchestrator"))
+```
+
+```bash
+pip install "inspectai[claude]"
+ant auth login                      # or: export ANTHROPIC_API_KEY=...
+inspectai lineage run claude_agent_sdk_agents.py
+```
+
+The tree shows the main agent, each `spawn <subagent>` call, the subagent under it, and every tool call (`WebSearch`, `Bash`, `Read`, …) under the agent that made it, with inputs, results and timing. `lineage_hooks(tools=False)` shows only agents. To keep your own hooks, pass them in: `lineage_hooks(existing=my_hooks)`.
+
+### OpenAI Agents SDK
+
+[`openai_agents_sdk.py`](examples/real_agents/openai_agents_sdk.py): a triage agent hands off to an orders agent, which calls a `lookup_order` tool.
+
+```python
+from inspectai.integrations import openai_agents
+
+openai_agents.install(model_calls=True)   # model_calls: also show each model request
+```
+
+```bash
+pip install "inspectai[openai]"
+export OPENAI_API_KEY=...
+inspectai lineage run openai_agents_sdk.py
+```
+
+The tree shows the workflow, each agent, handoffs (`handoff → orders agent`), tool calls with their input and output, and with `model_calls=True` every model request. The SDK's own tracing to the OpenAI dashboard keeps working next to it.
+
+### OpenAI Codex CLI
+
+[`codex_agent.py`](examples/real_agents/codex_agent.py): an orchestrator gives two tasks to Codex. Codex is a separate program, so call it through `run_codex()`. It runs `codex exec --json` and records each command, file change, tool call and message as a child of the Codex node.
+
+```python
+from inspectai.integrations.codex import run_codex
+
+answer = run_codex("Summarize this repository", cwd="path/to/repo", args=["--skip-git-repo-check"])
+```
+
+```bash
+npm install -g @openai/codex && codex login
+pip install inspectai
+inspectai lineage run codex_agent.py
+```
+
+`codex exec` is read-only by default. Pass `args=["--sandbox", "workspace-write"]` to let it edit files.
+
+### Agents behind an HTTP service
+
+If your agents (Claude, OpenAI or anything else) run behind a web service, start it with `inspectai lineage serve -- …` and send a mock request with `inspectai lineage request URL -d '{...}'`, as described [above](#trace-a-mock-request-through-a-running-system). For LLM agents you can't change, `--carry body --instruct FIELD` asks the model itself to fill in the lineage record. How reliable that is depends on the model.
+
+### Watching resource usage of a real agent run
+
+Line watching works on any of these scripts too. For example, `inspectai watch 51 52 claude_api_agents.py` watches the orchestrator's lines, then `python claude_api_agents.py`. The numbers are for your Python process. Work done by Claude, OpenAI or Codex runs elsewhere (on the provider's servers or in the Codex process), so it shows up as time, not as CPU or memory.
+
 ## Uninstalling
 
 ```bash

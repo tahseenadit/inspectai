@@ -576,10 +576,28 @@ def cmd_lineage_serve(ns: argparse.Namespace) -> int:
     print(f"inspectai: recording agent calls for traced requests ({', '.join(patterns) or 'decorated functions only'})",
           file=sys.stderr)
     print("inspectai: send a mock request with: inspectai lineage request URL -d '{...}'", file=sys.stderr)
+    import signal
+
+    child = subprocess.Popen(cmd, env=env)
+
+    def forward(signum, _frame):
+        # Stopping `inspectai lineage serve` stops the server it started.
+        try:
+            child.send_signal(signum)
+        except OSError:
+            pass
+
+    for name in ("SIGTERM", "SIGHUP"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), forward)
     try:
-        return subprocess.call(cmd, env=env)
+        return child.wait()
     except KeyboardInterrupt:
-        return 130
+        try:
+            return child.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            return 130
 
 
 def cmd_lineage_watch(ns: argparse.Namespace) -> int:

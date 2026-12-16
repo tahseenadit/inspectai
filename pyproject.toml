@@ -25,7 +25,9 @@ dependencies = ["psutil>=5.9", "rich>=13"]
 
 [project.optional-dependencies]
 gpu = ["nvidia-ml-py>=12"]
-dev = ["pytest>=7", "fastapi", "uvicorn", "flask", "requests", "httpx"]
+claude = ["anthropic", "claude-agent-sdk"]
+openai = ["openai-agents"]
+dev = ["pytest>=7", "fastapi", "uvicorn", "flask", "requests", "httpx", "anthropic", "openai-agents", "claude-agent-sdk"]
 
 [project.scripts]
 inspectai = "inspectai.cli:main"
