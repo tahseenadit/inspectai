@@ -289,6 +289,11 @@ def _decodable(model: Model) -> List[Tensor]:
 
 
 def _sample_tensor(t: Tensor, want: int, chunk: int = 4096) -> np.ndarray:
+    """want values from t: runs of `chunk` consecutive values at evenly spaced places; small tensors are
+    read whole and every k-th value is kept."""
+    if t.params <= 4 * chunk:
+        v = np.asarray(t.values()).reshape(-1)
+        return v[np.linspace(0, v.size - 1, min(want, v.size)).astype(np.int64)]
     raw = t.read_raw(None)
     units = max(1, chunk // t.block)  # blocks (or elements) per chunk
     rows = raw.size // t.raw_per_block

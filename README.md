@@ -345,9 +345,32 @@ Sections only appear when the model has something for them. A model without quan
 - **Decoders.** Each storage type is decoded the way its format defines: FP16/BF16/FP8 to FP32, and GGUF blocks dequantized with their scales. Q8_0 and Q4_0 are decoded by inspectai (checked against the reference). The other GGUF types (K-quants, IQ types) are decoded with the `gguf` package (`pip install gguf`). Packed GPTQ/AWQ weights are counted and their metadata measured, but not decoded.
 - **Decode benchmark.** For each storage type, the first 1,000,000 weights in file order (`--bench-weights N`), as stored, are loaded into memory and decoded to FP32 `--repeat` times (default 7). The median is shown. One CPU thread, NumPy. The total decoding time is projected from those speeds; `--full` decodes every weight once and reports the measured total as well.
 - **Linear scaling.** Each decoder is also timed on N/8, N/4, N/2 and N weights (best of 7 runs per size). Throughput is called linear when the throughput at N stays within 15% of the throughput at N/8.
-- **Weights.** 20,000,000 weights are sampled evenly from every tensor (`--sample N`), or all of them with `--full`.
+- **Weights.** See [How the Weights panel samples a model](#how-the-weights-panel-samples-a-model) below.
 
 This measures how fast stored weights become FP32 values, not how fast the model generates tokens.
+
+### How the Weights panel samples a model
+
+To stay fast on big models, the **Weights** panel does not read every weight. It reads a sample of about **20,000,000** learned weights and computes its numbers from that: range, mean and standard deviation, zeros, outliers, distinct values and the distribution. Models with 20,000,000 learned weights or fewer are read in full, and `--full` reads every weight of any model. `--sample N` changes the sample size.
+
+**Every tensor gives its share.** The sample is split between tensors in proportion to their size, so a big tensor gives more values and a small one gives fewer, and no tensor is skipped. For GPT-2 (124.44M learned weights), 20M is about 1 in every 6.2 weights, so:
+
+| Tensor | Weights | Values read (about) |
+| --- | --- | --- |
+| `wte.weight` (token embeddings) | 38.6M | 6.2M |
+| `h.0.mlp.c_fc.weight` | 2.36M | 380K |
+| `h.0.ln_1.weight` (a layer norm) | 768 | 123 |
+
+**Spread out, not just the start.** Inside a tensor, the values are not taken from the beginning only:
+
+- In a tensor bigger than 16,384 weights, inspectai reads short runs of 4,096 consecutive weights at evenly spaced places from the start to the end of the tensor. For example, `wte.weight` gives about 1,500 runs, one roughly every 25,000 weights. Reading runs rather than single values keeps disk reads fast on memory-mapped files, and keeps quantization blocks (such as Q4_K's 256-weight blocks) whole, so they decode correctly.
+- A tensor of 16,384 weights or fewer is read whole, and every k-th value is kept, for example every 6th value of a layer norm.
+
+So the sample is a scaled-down copy of the whole model. Percentages and the shape of the distribution come out almost the same as a full read. The exact minimum and maximum, very rare outliers and the count of distinct values can differ a little, because some values are never read. Use `--full` when you need those exact.
+
+**What is left out.** Buffers (attention masks, rotary caches, position ids and the like, see the Architecture panel) and quantization metadata tensors (GPTQ/AWQ scales and zero points) are not part of the sample. Neither are weights whose storage type inspectai cannot decode (the panel says how many). Weights are always decoded with the model's own format first, so a Q4_K model is sampled as the values Q4_K decodes to.
+
+The **Decoding speed** panel does not use this sample. It times the first `--bench-weights` weights (default 1,000,000) of each storage type in file order.
 
 ### Time your own codec (optional)
 
