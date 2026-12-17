@@ -112,6 +112,7 @@ def _human_arch(meta: Dict[str, Any], fmt: str) -> Dict[str, Any]:
 
 def architecture(model: Model, top: int = 15) -> Dict[str, Any]:
     tensors = [t for t in model.tensors if t.role == "weights"]
+    buffers = [t for t in model.tensors if t.role == "buffer"]
     total = sum(t.params for t in tensors) or 1
     # The repeated block is the prefix whose numbered children hold the most parameters.
     by_prefix: Dict[str, int] = defaultdict(int)
@@ -135,6 +136,11 @@ def architecture(model: Model, top: int = 15) -> Dict[str, Any]:
         else:
             outside[cat] += t.params
 
+    for t in buffers:
+        prefix, idx = _layer_of(t.name)
+        if stack is not None and prefix == stack and idx in layers:
+            layers[idx]["buffers"] += t.params
+
     layer_rows = []
     for idx in sorted(layers):
         row = dict(layers[idx])
@@ -156,9 +162,28 @@ def architecture(model: Model, top: int = 15) -> Dict[str, Any]:
                        f"repeated layers ({stack}.N)" + (", each the same size" if uniform else ""))
     for k, v in where[:3]:
         summary.append(f"{k}: {100.0 * v / total:.1f}%")
+    buf_groups: Dict[str, Dict[str, Any]] = OrderedDict()
+    for t in buffers:
+        g = buf_groups.setdefault(t.kind, {"tensors": 0, "values": 0, "bytes": 0, "dtypes": set(), "shapes": set(),
+                                           "examples": []})
+        g["tensors"] += 1
+        g["values"] += t.params
+        g["bytes"] += t.nbytes
+        g["dtypes"].add(t.dtype)
+        g["shapes"].add(" x ".join(map(str, t.shape)) or "scalar")
+        if len(g["examples"]) < 3:
+            g["examples"].append(t.name)
+    for g in buf_groups.values():
+        g["dtypes"] = sorted(g["dtypes"])
+        g["shapes"] = sorted(g["shapes"])[:4]
+    buffer_values = sum(t.params for t in buffers)
     return {
         "total_params": sum(t.params for t in tensors),
+        "buffer_values": buffer_values,
+        "total_stored_values": sum(t.params for t in tensors) + buffer_values,
+        "buffers": buf_groups,
         "total_tensors": len(tensors),
+        "total_buffer_tensors": len(buffers),
         "total_layers": len(layer_rows),
         "layer_stack": stack,
         "params_in_layers": in_layers,
@@ -222,7 +247,9 @@ def storage(model: Model) -> Dict[str, Any]:
               "bytes": os.path.getsize(f)} for f in model.files]
     file_bytes = sum(f["bytes"] for f in files)
     weights = [t for t in model.tensors if t.role == "weights"]
-    meta_t = [t for t in model.tensors if t.role != "weights"]
+    meta_t = [t for t in model.tensors if t.role == "quant metadata"]
+    buf_t = [t for t in model.tensors if t.role == "buffer"]
+    buf_bytes = sum(t.nbytes for t in buf_t)
     params = sum(t.params for t in weights)
     groups: Dict[str, List[Tensor]] = defaultdict(list)
     for t in weights:
@@ -236,7 +263,8 @@ def storage(model: Model) -> Dict[str, Any]:
         "files": files,
         "file_bytes": file_bytes,
         "weight_bytes": weight_bytes,
-        "header_and_other_bytes": max(0, file_bytes - weight_bytes - meta_bytes),
+        "buffer_bytes": buf_bytes,
+        "header_and_other_bytes": max(0, file_bytes - weight_bytes - meta_bytes - buf_bytes),
         "bits_per_weight": (weight_bytes + meta_bytes) * 8 / params if params else 0.0,
         "by_storage_type": by_type,
         "decoder_metadata_bytes": in_block_meta + meta_bytes,

@@ -292,30 +292,49 @@ One command prints a structured report for a local model file. Everything in it 
 inspectai model PATH
 ```
 
-`PATH` is **your model**, and you replace it with a real path:
+`PATH` is **your model**. There are two ways to point at it.
 
-| PATH can be | Example |
-| --- | --- |
-| A single model file: `.safetensors`, `.gguf`, `.onnx`, `.pt`/`.pth`/`.bin`, `.npy`/`.npz` | `inspectai model ~/models/llama-3-8b-q4_k_m.gguf` |
-| A folder that holds the model (for example a downloaded Hugging Face model with `config.json` and shards) | `inspectai model ~/models/gpt2` |
-| A Hugging Face model id; its safetensors weights and `config.json` are downloaded first (needs `pip install huggingface_hub`, or the `hf` extra) | `inspectai model gpt2` |
+**1. A Hugging Face model id: use this when the model is on Hugging Face and you have not downloaded it.**
+
+```bash
+pip install -e ".[hf]"                                          # once: installs huggingface_hub
+inspectai model gpt2                                            # downloads, then inspects
+inspectai model gpt2 --codec examples/models/my_codec.py        # same, and also times your codec
+inspectai model meta-llama/Llama-3.2-1B                         # any id from huggingface.co (gated models need `hf auth login`)
+```
+
+The id is the part of the model's page address after `huggingface.co/`. inspectai downloads only the `.safetensors` weights and `config.json` into the Hugging Face cache (`~/.cache/huggingface`), so the second run is instant. This works only for repos that publish `.safetensors` files; for a GGUF repo, download the `.gguf` file you want and use option 2.
+
+**2. A local path: use this when the model is already on your disk.**
+
+```bash
+inspectai model /path/to/model-folder                                   # a folder with config.json and *.safetensors
+inspectai model /path/to/model.gguf                                     # or a single .safetensors, .gguf, .onnx, .pt/.pth/.bin, .npy/.npz file
+inspectai model /path/to/model-folder --codec examples/models/my_codec.py
+```
+
+Replace `/path/to/...` with where the model really is. `~/models/gpt2` in other examples is only a place where you *might* have saved a model; if that folder does not exist on your machine, you will get "no such file or folder". A model you fetched with option 1 lives under `~/.cache/huggingface/hub/models--ORG--NAME/snapshots/<hash>/`, and you can pass that folder too.
+
+inspectai checks for a local path first. Only when nothing exists at that path and it looks like a model id (`gpt2`, `org/name`) does it try Hugging Face.
+
+`--codec examples/models/my_codec.py` works with both options. The codec path is relative to where you run the command, so run it from the inspectai folder (or give the full path to your codec file). Leave `--codec` out to inspect the model on its own.
 
 More examples:
 
 ```bash
-inspectai model ~/models/gpt2 --json > report.json                          # every number as JSON
-inspectai model ~/models/gpt2 --codec examples/models/my_codec.py           # optional, see "Time your own codec"
+inspectai model gpt2 --json > report.json      # every number as JSON
+inspectai model gpt2 --full                    # read and decode every weight, not a sample
 ```
 
 ![inspectai model report](docs/model-report.svg)
 
 | Panel | What it shows |
 | --- | --- |
-| **Model** | Path, format, architecture, number of weights, tensors and layers, size on disk and bits per weight. |
+| **Model** | Path, format, architecture, learned parameters, buffers (when the file has any) and the total stored, tensors, layers, size on disk and bits per weight. |
 | **Machine** | Platform (e.g. `macOS-15.7.4-arm64-arm-64bit`), processor, cores, RAM, GPU, Python and NumPy versions. |
 | **Storage** | One row per storage type the model uses (F16, BF16, FP8, Q8_0, Q4_K, IQ2_XS ...): how it is encoded, weights, bytes, bits per weight, code bits per weight and decoder metadata bytes (block scales, mins, zero points). Also: quantization tensors (GPTQ/AWQ scales, qzeros, g_idx ...), the `quantization_config`, codebooks where the format has one, total decoder metadata, header bytes, and the saving against FP32 and FP16. |
-| **Architecture** | Settings from `config.json` or the GGUF metadata (ONNX: producer, opset, operator counts), where the parameters are (embedding, attention, MLP, norm, head), a per-layer table, the largest tensors with their shapes, and the most common shapes. |
-| **Weights** | The weights after the model's own decoder: range, mean and standard deviation, zeros, outliers beyond 6σ, distinct values, and a value histogram. |
+| **Architecture** | Settings from `config.json` or the GGUF metadata (ONNX: producer, opset, operator counts), where the parameters are (embedding, attention, MLP, norm, head), a per-layer table, the largest tensors with their shapes, and the most common shapes. When the file also stores **buffers** (tensors that are not learned, such as GPT-2's causal attention masks in `h.N.attn.bias`, rotary caches, position ids, batch-norm running statistics), they get their own table and per-layer column, and are counted separately from the learned parameters. |
+| **Weights** | The learned weights after the model's own decoder: range, mean and standard deviation, zeros, outliers beyond 6σ, distinct values, and a value histogram. |
 | **Decoding speed** | For each storage type: the decoder used, million weights decoded per second, the time to decode all weights of that type, and whether throughput scales linearly. Then the total weights decoding time for the whole model. |
 
 Sections only appear when the model has something for them. A model without quantization shows no code bits or decoder metadata. A format without a codebook shows no codebook.

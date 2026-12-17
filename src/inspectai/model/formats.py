@@ -43,7 +43,8 @@ class Tensor:
     # The format's decoder: stored data -> float32 values. None when it can't be decoded here.
     decode: Optional[Decoder] = None
     decoder: str = ""  # which implementation decodes it
-    role: str = "weights"  # "weights" or "quant metadata" (scales, zero points, group indexes ...)
+    role: str = "weights"  # "weights", "buffer" (masks, caches ...) or "quant metadata" (scales, zero points ...)
+    kind: str = ""  # for buffers: what it is, e.g. "attention mask"
     logical_params: Optional[int] = None  # for packed tensors: weights held, not array elements
     not_decoded_reason: str = ""
     block: int = 1  # weights per block (block formats such as Q4_K)
@@ -167,6 +168,49 @@ def _quant_bits(meta: Dict[str, Any]) -> Optional[int]:
         if isinstance(q.get(k), int):
             return q[k]
     return None
+
+
+# Stored tensors that are not learned parameters: fixed masks, caches, running statistics.
+_BUFFER_NAMES = [
+    (re.compile(r"(^|[._])masked_bias$"), "attention mask fill value"),
+    (re.compile(r"(^|[._])(causal_mask|attn_mask|attention_mask|bias_mask|mask)$"), "attention mask"),
+    (re.compile(r"(^|[._])position_ids$"), "position ids"),
+    (re.compile(r"(^|[._])token_type_ids$"), "token type ids"),
+    (re.compile(r"(^|[._])inv_freq$"), "rotary frequencies"),
+    (re.compile(r"(^|[._])(cos_cached|sin_cached|_cos_cached|_sin_cached|cos|sin)$"), "rotary cache"),
+    (re.compile(r"(^|[._])(running_mean|running_var)$"), "batch-norm running statistics"),
+    (re.compile(r"(^|[._])num_batches_tracked$"), "batch-norm counter"),
+]
+
+
+def _looks_like_mask(t: Tensor) -> bool:
+    """A square 2-D+ tensor holding only 0 and 1, e.g. GPT-2's stored causal mask in h.N.attn.bias."""
+    if len(t.shape) < 2 or t.shape[-1] != t.shape[-2] or t.shape[-1] < 16 or t.decode is None or t.read_raw is None:
+        return False
+    try:
+        head = np.asarray(t.values(4096))
+        raw = t.read_raw(None)
+        n = raw.size // t.raw_per_block
+        tail = np.asarray(t.decode(np.asarray(raw[(n - 1) * t.raw_per_block:]))).reshape(-1)
+    except Exception:
+        return False
+    vals = np.concatenate([head, tail])
+    return bool(vals.size and np.all((vals == 0) | (vals == 1)))
+
+
+def mark_buffers(tensors: List[Tensor]) -> None:
+    for t in tensors:
+        if t.role != "weights":
+            continue
+        for rx, kind in _BUFFER_NAMES:
+            if rx.search(t.name):
+                if kind == "rotary cache" and "rotary" not in t.name and "rope" not in t.name:
+                    continue
+                t.role, t.kind = "buffer", kind
+                break
+        else:
+            if _looks_like_mask(t):
+                t.role, t.kind = "buffer", "attention mask"
 
 
 def mark_quant_tensors(tensors: List[Tensor], meta: Dict[str, Any]) -> None:
@@ -615,6 +659,7 @@ def open_model(path: str) -> Model:
         if fmt in ("safetensors", "pytorch") and os.path.exists(cfg):
             model.metadata.setdefault("config", _read_json(cfg))
     mark_quant_tensors(model.tensors, model.metadata)
+    mark_buffers(model.tensors)
     return model
 
 

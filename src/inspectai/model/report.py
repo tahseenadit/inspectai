@@ -67,8 +67,13 @@ def _overview(r: Dict[str, Any]) -> Panel:
         ("Model", m["path"]),
         ("Format", f"{m['format']}" + (f" ({m['files']} files)" if m["files"] > 1 else "")),
         ("Architecture", arch),
-        ("Parameters", f"{human_count(a['total_params'])} ({a['total_params']:,})"),
-        ("Tensors", f"{a['total_tensors']:,}"),
+        ("Parameters", f"{human_count(a['total_params'])} ({a['total_params']:,}) learned"),
+        ("Buffers", (f"{human_count(a['buffer_values'])} stored values that are not learned parameters: "
+                     + ", ".join(f"{k} ({human_count(g['values'])})" for k, g in a["buffers"].items())
+                     + f".  Stored in total: {human_count(a['total_stored_values'])}")
+         if a.get("buffer_values") else None),
+        ("Tensors", f"{a['total_tensors']:,}" + (f" + {a['total_buffer_tensors']} buffers"
+                                                 if a.get("total_buffer_tensors") else "")),
         ("Layers", f"{a['total_layers']}" + (f"  ({a['layer_stack']}.N)" if a.get("layer_stack") else "")),
         ("Size on disk", f"{human_bytes(s['file_bytes'])}  ({s['bits_per_weight']:.2f} bits per weight)"),
     ]
@@ -114,6 +119,9 @@ def _storage(r: Dict[str, Any]) -> Panel:
         ("File size", f"{human_bytes(s['file_bytes'])}" + (f" in {len(s['files'])} files" if len(s["files"]) > 1 else "")),
         ("Weights", human_bytes(s["weight_bytes"])),
     ]
+    if s.get("buffer_bytes"):
+        rows.append(("Buffers", f"{human_bytes(s['buffer_bytes'])} (masks, caches ...; not in the table above, "
+                                "see Architecture)"))
     q = s.get("quant_metadata_tensors")
     if q:
         rows.append(("Quantization tensors", f"{q['tensors']} tensors, {human_bytes(q['bytes'])} "
@@ -168,7 +176,8 @@ def _architecture(r: Dict[str, Any], max_layers: int) -> Panel:
     if layers:
         parts.append(Text(""))
         parts.append(Text(f"Per layer ({a['total_layers']} layers)", style="bold"))
-        cats = [c for c in ("attention", "mlp", "norm", "embedding", "other") if any(c in row for row in layers)]
+        cats = [c for c in ("attention", "mlp", "norm", "embedding", "other", "buffers")
+                if any(c in row for row in layers)]
         lt = Table(box=box.SIMPLE_HEAD, padding=(0, 1))
         lt.add_column("Layer", justify="right")
         lt.add_column("Params", justify="right")
@@ -190,6 +199,19 @@ def _architecture(r: Dict[str, Any], max_layers: int) -> Panel:
         parts.append(lt)
         if a.get("layers_uniform"):
             parts.append(Text("Every layer has the same number of parameters.", style="dim"))
+
+    if a.get("buffers"):
+        parts.append(Text(""))
+        parts.append(Text("Buffers (stored with the model, not learned)", style="bold"))
+        bt = Table(box=box.SIMPLE_HEAD, padding=(0, 1))
+        for c in ("Kind", "Tensors", "Values", "Bytes", "Type", "Shape", "Example"):
+            bt.add_column(c, justify="right" if c in ("Tensors", "Values", "Bytes") else "left", overflow="fold")
+        for k, g in a["buffers"].items():
+            bt.add_row(k, str(g["tensors"]), human_count(g["values"]), human_bytes(g["bytes"]),
+                       ", ".join(g["dtypes"]), ", ".join(g["shapes"]), g["examples"][0])
+        parts.append(bt)
+        parts.append(Text("Parameter counts, shares and the Weights panel cover learned parameters only.",
+                          style="dim"))
 
     parts.append(Text(""))
     parts.append(Text("Largest tensors", style="bold"))
@@ -226,7 +248,7 @@ def _weights(r: Dict[str, Any]) -> Panel:
                      title="[bold]Weights", box=box.ROUNDED)
     src = w["source"]
     rows = [
-        ("Weights read", f"{w['weights']:,}" + (" (all)" if src.get("all") else
+        ("Learned weights read", f"{w['weights']:,}" + (" (all)" if src.get("all") else
                                                 f", sampled evenly from {human_count(src['decodable_weights'])}")
          + ", decoded with the model's own format"),
         ("Range", f"{w['min']:.6g} to {w['max']:.6g}"),

@@ -332,3 +332,40 @@ def test_hub_id(tmp_path, monkeypatch, st_model):
     m = open_model("some-org/tiny-gpt2")
     assert calls["id"] == "some-org/tiny-gpt2" and "*.safetensors" in calls["patterns"]
     assert m.format == "safetensors" and m.metadata["config"]["model_type"] == "gpt2"
+
+
+def test_buffers_are_labelled_not_dropped(tmp_path):
+    ts = _gpt2(L=2, d=64)
+    learned = sum(a.size for a in ts.values())
+    mask = np.tril(np.ones((32, 32), np.float32)).reshape(1, 1, 32, 32)
+    for i in range(2):
+        ts[f"h.{i}.attn.bias"] = mask  # GPT-2 stores its causal mask under this name
+    ts["h.0.attn.masked_bias"] = np.array(-1e4, np.float32)
+    p = tmp_path / "model.safetensors"
+    _save_safetensors(p, ts, "F32")
+    m = open_model(str(p))
+    kinds = {t.name: t.kind for t in m.tensors if t.role == "buffer"}
+    assert kinds == {"h.0.attn.bias": "attention mask", "h.1.attn.bias": "attention mask",
+                     "h.0.attn.masked_bias": "attention mask fill value"}
+    r = inspect(m, bench_weights=20_000, repeat=1)
+    a = r["architecture"]
+    assert a["total_params"] == learned
+    assert a["buffer_values"] == 2 * 32 * 32 + 1
+    assert a["total_stored_values"] == learned + 2 * 32 * 32 + 1
+    assert a["buffers"]["attention mask"]["tensors"] == 2
+    assert a["layers"][0]["buffers"] == 32 * 32 + 1
+    assert r["storage"]["buffer_bytes"] == (2 * 32 * 32 + 1) * 4
+    assert r["weights"]["weights"] == learned  # stats cover learned weights only
+    # A real 1-D bias stays a learned parameter.
+    assert next(t for t in m.tensors if t.name == "h.0.ln_1.weight").role == "weights"
+
+
+def test_mask_detected_by_values(tmp_path):
+    ts = {"layers.0.weight": np.ones((8, 8), np.float32) * 0.5,
+          "layers.0.tri": np.tril(np.ones((64, 64), np.float32))}
+    p = tmp_path / "m.safetensors"
+    _save_safetensors(p, ts, "F32")
+    m = open_model(str(p))
+    roles = {t.name: (t.role, t.kind) for t in m.tensors}
+    assert roles["layers.0.tri"] == ("buffer", "attention mask")
+    assert roles["layers.0.weight"][0] == "weights"
