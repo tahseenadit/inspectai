@@ -369,3 +369,29 @@ def test_mask_detected_by_values(tmp_path):
     roles = {t.name: (t.role, t.kind) for t in m.tensors}
     assert roles["layers.0.tri"] == ("buffer", "attention mask")
     assert roles["layers.0.weight"][0] == "weights"
+
+
+def test_fp16_range_warns_when_sampled(st_model, tmp_path):
+    path, _ = st_model
+    p = tmp_path / "f32.safetensors"
+    _save_safetensors(p, _gpt2(), "F32")
+    r = inspect(open_model(str(p)), sample=10_000, bench=False)
+    hit = [i for i in r["insights"] if "FP16's range" in i["text"]]
+    assert hit and hit[0]["level"] == "warn" and "--full" in hit[0]["text"]
+    r = inspect(open_model(str(p)), full=True, bench=False)
+    hit = [i for i in r["insights"] if "FP16's range" in i["text"]]
+    assert hit and hit[0]["level"] == "info" and "all" in hit[0]["text"]
+
+
+def test_no_warnings_flag(tmp_path):
+    p = tmp_path / "f32.safetensors"
+    _save_safetensors(p, _gpt2(), "F32")
+    base = [sys.executable, "-m", "inspectai", "model", str(p), "--sample", "10000", "--no-bench", "--json"]
+    with_w = json.loads(subprocess.run(base, capture_output=True, text=True).stdout)
+    assert any(i["level"] == "warn" for i in with_w["insights"])
+    out = subprocess.run(base + ["--no-warnings"], capture_output=True, text=True)
+    d = json.loads(out.stdout)
+    assert all(i["level"] != "warn" for i in d["insights"]) and d["warnings_hidden"] >= 1
+    out = subprocess.run(base[:-1] + ["--no-warnings"], capture_output=True, text=True,
+                         env={**__import__("os").environ, "COLUMNS": "150"})
+    assert "warning(s) hidden by --no-warnings" in out.stdout and "Run with --full" not in out.stdout

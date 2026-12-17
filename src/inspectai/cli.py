@@ -640,6 +640,17 @@ def _add_show_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--width", type=int, default=70, help="characters of argument / result text per call")
 
 
+def _silence_library_warnings() -> None:
+    import logging
+    import warnings
+
+    warnings.filterwarnings("ignore")
+    os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
+    os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+    for name in ("transformers", "huggingface_hub", "torch"):
+        logging.getLogger(name).setLevel(logging.ERROR)
+
+
 def progress_hint(path: str) -> bool:
     from .model.formats import _HF_ID
 
@@ -656,6 +667,8 @@ def cmd_model(args: argparse.Namespace) -> int:
     from rich.console import Console
 
     err = Console(stderr=True, highlight=False)
+    if args.no_warnings:
+        _silence_library_warnings()
     try:
         if progress_hint(args.path):
             err.print(f"[dim]{args.path} is not a local path; downloading it from Hugging Face ...")
@@ -693,6 +706,10 @@ def cmd_model(args: argparse.Namespace) -> int:
     finally:
         if status is not None:
             status.stop()
+    if args.no_warnings:
+        dropped = [i for i in report.get("insights", []) if i["level"] == "warn"]
+        report["insights"] = [i for i in report.get("insights", []) if i["level"] != "warn"]
+        report["warnings_hidden"] = len(dropped)
     if args.save:
         with open(args.save, "w", encoding="utf-8") as f:
             json.dump(report, f, indent=2, default=str)
@@ -777,6 +794,9 @@ def build_parser() -> argparse.ArgumentParser:
     md.add_argument("--run-repeat", type=int, default=10, help="timed forward passes per dtype for --run (default 10)")
     md.add_argument("--train-steps", type=int, default=5, help="timed training steps for --run (default 5)")
     md.add_argument("--no-train", action="store_true", help="with --run, skip the training measurement")
+    md.add_argument("--no-warnings", action="store_true",
+                    help="leave warning-level insights out of the terminal report and the --json output, "
+                    "and silence warnings printed by torch, transformers and huggingface_hub")
     md.set_defaults(func=cmd_model)
 
     lg = sub.add_parser("lineage", help="record and show which agent called which, with what data")

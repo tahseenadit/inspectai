@@ -428,6 +428,9 @@ def _insights(r: Dict[str, Any]) -> Panel:
     t.add_column()
     for x in r["insights"]:
         t.add_row("[yellow]![/yellow]" if x["level"] == "warn" else "[cyan]•[/cyan]", x["text"])
+    hidden = r.get("warnings_hidden")
+    if hidden:
+        t.add_row("", Text(f"{hidden} warning(s) hidden by --no-warnings.", style="dim"))
     return Panel(t, title="[bold]Insights", box=box.ROUNDED, expand=True)
 
 
@@ -449,6 +452,6 @@ def render(report: Dict[str, Any], console: Console = None, max_layers: int = 40
         console.print(_training(report))
     if report.get("decode_impact"):
         console.print(_impact(report))
-    if report.get("insights"):
+    if report.get("insights") or report.get("warnings_hidden"):
         console.print(_insights(report))
     console.print(Text(f"Done in {report['seconds']:.1f} s. Add --json for every number.", style="dim"))

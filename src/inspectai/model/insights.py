@@ -86,6 +86,7 @@ def insights(report: Dict[str, Any]) -> List[Dict[str, str]]:
     cfg = a.get("config") or {}
     cfg_dtype = cfg.get("torch_dtype") or cfg.get("dtype")
     run = report.get("run") or {}
+    sampled = bool(w) and not w.get("source", {}).get("all", True)
 
     # Stored precision vs the precision the config or the runtime computes in.
     stored_name = {"F32": "float32", "F16": "float16", "BF16": "bfloat16"}.get(main or "", None)
@@ -100,14 +101,19 @@ def insights(report: Dict[str, Any]) -> List[Dict[str, str]]:
                     f"at load and memory doubles to {_gb(params * 4)}. Pass dtype=torch.{stored_name} to keep "
                     f"them as stored.")
         if (w.get("abs_max") or 0) > _FP16_MAX and main == "BF16":
-            add("warn", f"The largest weight is {w['abs_max']:.4g}, above the FP16 limit of 65,504. Converting "
+            add("warn", f"The largest weight{' read' if sampled else ''} is {w['abs_max']:.4g}, above the FP16 limit of 65,504. Converting "
                         "these BF16 weights to FP16 would overflow to infinity; use BF16 or FP32.")
     if main == "F32":
         add("info", f"Weights are stored as FP32. Storing them as BF16 or FP16 would halve the file "
                     f"({_gb(s['weight_bytes'])} to about {_gb(s['weight_bytes'] / 2)}).")
-        if w and (w.get("abs_max") or 0) <= _FP16_MAX:
-            add("info", f"Every sampled weight fits in FP16's range (largest {w.get('abs_max', 0):.4g} "
-                        f"<= 65,504), so FP16 storage would not overflow.")
+        if w and (w.get("abs_max") or 0) <= _FP16_MAX and sampled:
+            add("warn", f"Every sampled weight fits in FP16's range (largest {w.get('abs_max', 0):.4g} "
+                        f"<= 65,504), but only {w['weights']:,} of {w['source']['decodable_weights']:,} weights "
+                        "were read, so a rare larger weight could have been missed. Run with --full to check "
+                        "every weight before converting to FP16.")
+        elif w and (w.get("abs_max") or 0) <= _FP16_MAX:
+            add("info", f"Every weight fits in FP16's range (largest {w.get('abs_max', 0):.4g} "
+                        f"<= 65,504, all {w['weights']:,} weights checked), so FP16 storage would not overflow.")
         elif w:
             add("warn", f"The largest weight ({w['abs_max']:.4g}) is above FP16's limit of 65,504; use BF16, "
                         "not FP16, if you shrink this model.")

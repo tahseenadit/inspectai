@@ -391,7 +391,30 @@ inspectai model gpt2 --run
 inspectai model /path/to/model-folder --run --device cuda --batch 4 --seq 512
 ```
 
-`--run` works for Hugging Face style models: safetensors or PyTorch weights with a `config.json` that transformers can load. GGUF, ONNX and NumPy files are not run (the report says so in Insights). Without `--run`, nothing is executed; if torch and transformers are installed, Insights reminds you that `--run` is available.
+**Which models can be run.** `--run` works only for **Hugging Face style models**: safetensors or PyTorch weights with a `config.json` that transformers can load (a Hugging Face id such as `gpt2`, or a downloaded model folder). **GGUF, ONNX and NumPy files are not run**, so they get the file-based panels and insights only, and Insights says why the model was not run. Without `--run`, nothing is executed; if torch and transformers are installed and the model could run, Insights reminds you that `--run` is available.
+
+**Where it runs: `--device`.** The default is `auto`, which picks the best device on the machine you run the command on: an NVIDIA GPU (`cuda`) if PyTorch can see one, otherwise Apple's GPU (`mps`) on an Apple Silicon Mac, otherwise the CPU. So on a MacBook with an M-series chip the default is `mps`; the Inference panel shows which device was used. Speed findings are true for that device only: FP16 is often slower than FP32 on a CPU and faster on a GPU. To measure for the place the model will really run, run inspectai on that machine, or pick a device with `--device cpu`, `--device mps` or `--device cuda`.
+
+#### Examples: Hugging Face model vs GGUF or ONNX file
+
+A Hugging Face model gets everything, including inference, training and the measured insights:
+
+```bash
+pip install torch transformers huggingface_hub
+inspectai model gpt2 --run                          # by id: downloads, then runs on your default device
+inspectai model /path/to/llama-folder --run --device cpu --seq 256
+```
+
+A GGUF or ONNX file gets the file-based report: Model, Machine, Storage, Architecture, Weights, Decoding speed and the file-based insights. `--run` is accepted but only adds a note that the model was not run:
+
+```bash
+pip install gguf                                    # decodes K-quant and IQ GGUF types
+inspectai model /path/to/llama-3-8b-q4_k_m.gguf
+pip install onnx
+inspectai model /path/to/model.onnx
+```
+
+For a GGUF model you get, for example, the mix of quantization types (Q4_K, Q6_K, Q8_0 ...) with code bits and block-scale metadata, decoding speed per type, and insights such as weights that could not be decoded or whether FP32 would fit in your RAM. Insights that need a model run (dtype speed comparisons, decode share of load and forward time, training) do not appear.
 
 It adds three panels:
 
@@ -421,7 +444,7 @@ Insights are rule-based checks written in [`src/inspectai/model/insights.py`](sr
 | Stored as FP16 / BF16 | Main storage type | Most learned weights are F16 or BF16: says what computing in FP32 would cost (memory doubles, every weight converted at load) | All formats | No |
 | BF16 weights too big for FP16 | Main storage type and the largest weight read | Weights are BF16 and the largest one is above 65,504, FP16's maximum | All formats | No |
 | Stored as FP32 | Main storage type and weight bytes | Most learned weights are F32: says the file size at BF16 or FP16 | All formats | No |
-| FP32 weights fit in FP16 | Main storage type and the largest weight read | Weights are F32: says whether the largest weight fits FP16's range (a warning when it does not) | All formats | No |
+| FP32 weights fit in FP16 | Main storage type and the largest weight read | Weights are F32: says whether the largest weight fits FP16's range. A **warning** when it does not, and also a **warning** when it does but only a sample was read (without `--full`), because a rare larger weight could have been missed | All formats | No |
 | Buffers in the file | Buffers found (attention masks, rotary caches, position ids, batch-norm statistics) | The file stores any buffers: gives their share of the file | All formats | No |
 | Quantization metadata | GPTQ/AWQ scales, zero points, `g_idx` and similar tensors | The file has any: gives their share of the file | Mostly safetensors (GPTQ/AWQ), ONNX (DequantizeLinear inputs) | No |
 | Weights not decoded | Storage types inspectai could not decode | Any storage type was skipped (for example packed GPTQ weights, or K-quants without the `gguf` package) | All formats | No |
@@ -436,7 +459,7 @@ Insights are rule-based checks written in [`src/inspectai/model/insights.py`](sr
 | Not measured | Why `--run` could not run the model | `--run` was given but the model cannot run here (format, no `config.json`, torch/transformers missing) | All formats | Given, but unavailable |
 | `--run` is available | Whether the model could be run | `--run` was not given, and torch and transformers are installed and the model can run | Hugging Face style | No |
 
-Two notes. The largest weight comes from the Weights panel's sample unless you pass `--full`, so the FP16-range checks are exact only with `--full` (a sample can miss a rare outlier). And the measured checks reflect this machine: FP16 is often slower than FP32 on a CPU and faster on a GPU, so run with `--device` set to where the model will actually run.
+Two notes. The largest weight comes from the Weights panel's sample unless you pass `--full`, so the FP16-range checks are exact only with `--full` (a sample can miss a rare outlier); without `--full` the "fits in FP16" finding is shown as a warning that says so. Warnings (marked `!`) can be hidden with `--no-warnings`. And the measured checks reflect this machine: FP16 is often slower than FP32 on a CPU and faster on a GPU, so run with `--device` set to where the model will actually run.
 
 Inputs are random token ids, because speed does not depend on what the tokens say. Timings depend on the machine, its load and the library versions; the confidence intervals show how stable they were. Load time is a single run, so treat it as rough.
 
@@ -450,6 +473,7 @@ Inputs are random token ids, because speed does not depend on what the tokens sa
 | `--run-repeat` | 10 | Timed forward passes per dtype. |
 | `--train-steps` | 5 | Timed training steps per setup. |
 | `--no-train` | | Skip the training measurement. |
+| `--no-warnings` | | Hide warning-level insights (the ones marked `!`) from the terminal report and the `--json` / `--save` output, and silence warnings printed by torch, transformers and huggingface_hub. The Insights panel says how many were hidden; the JSON has `warnings_hidden`. |
 
 ### Time your own codec (optional)
 
