@@ -861,7 +861,29 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _utf8_output() -> None:
+    """Make sure tree lines, arrows and bars can be printed.
+
+    On Windows, output that goes to a pipe or a file uses the ANSI code page
+    (e.g. cp1252), which can't encode characters like → or █ and would crash the
+    command. Such streams are switched to UTF-8; anything still unencodable is
+    replaced rather than raising.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", None) or "").lower().replace("-", "")
+        if enc == "utf8" or not hasattr(stream, "reconfigure"):
+            continue
+        try:
+            if stream.isatty():
+                stream.reconfigure(errors="replace")
+            else:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+        except (ValueError, OSError):
+            pass
+
+
 def main(argv: Optional[Iterable[str]] = None) -> int:
+    _utf8_output()
     parser = build_parser()
     ns = parser.parse_args(list(argv) if argv is not None else None)
     return int(ns.func(ns) or 0)

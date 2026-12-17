@@ -273,7 +273,7 @@ def test_flask_service_end_to_end(lw_home, tmp_path):
 
 def test_request_to_system_without_recording_says_so(lw_home, tmp_path):
     port = free_port()
-    proc = subprocess.Popen([sys.executable, "-m", "http.server", str(port)], cwd=tmp_path,
+    proc = subprocess.Popen([sys.executable, "-m", "http.server", "--bind", "127.0.0.1", str(port)], cwd=tmp_path,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             env=dict(os.environ, INSPECTAI_DISABLE="1"))
     try:
