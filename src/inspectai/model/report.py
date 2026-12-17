@@ -329,6 +329,108 @@ def _plugins(r: Dict[str, Any]) -> Panel:
                  title="[bold]Your codecs", box=box.ROUNDED, expand=True)
 
 
+_DN = {"float32": "FP32", "float16": "FP16", "bfloat16": "BF16", "float64": "FP64"}
+
+
+def _ci(st: Dict[str, Any], scale: float = 1000.0, unit: str = "ms") -> str:
+    lo, hi = st["ci95_median"]
+    return f"{st['median'] * scale:.2f} {unit} (95% CI {lo * scale:.2f} to {hi * scale:.2f}, n={st['n']})"
+
+
+def _cmp_text(c: Dict[str, Any]) -> str:
+    return (f"{c['ratio']:.2f}x (95% CI {c['ci95'][0]:.2f}x to {c['ci95'][1]:.2f}x, p={c['p_value']:.3g}, "
+            + ("[green]significant[/green]" if c["significant"] else "not significant") + ")")
+
+
+def _inference(r: Dict[str, Any]) -> Panel:
+    run = r["run"]
+    t = Table(box=box.SIMPLE_HEAD, padding=(0, 1))
+    for c in ("Compute dtype", "Load", "Forward pass (median, 95% CI)", "Prefill tok/s", "Generate tok/s",
+              "ms/token", "Weights in memory", "Memory added"):
+        t.add_column(c, justify="left" if c in ("Compute dtype", "Forward pass (median, 95% CI)") else "right",
+                     overflow="fold")
+    for x in run["inference"]:
+        name = _DN.get(x["compute_dtype"], x["compute_dtype"])
+        if "error" in x:
+            t.add_row(name, "", "[red]failed", "", "", "", "", "")
+            continue
+        t.add_row(name, human_time(x["load_s"]), _ci(x["forward"]), f"{x['prefill_tokens_per_s']:,.0f}",
+                  f"{x['decode_tokens_per_s']:,.1f}" if x.get("decode_tokens_per_s") else "",
+                  f"{x['ms_per_token']:.1f}" if x.get("ms_per_token") else "",
+                  human_bytes(x["param_bytes_in_memory"]),
+                  human_bytes(x["load_memory_added_bytes"] + x["run_memory_added_bytes"]))
+    first = next((x for x in run["inference"] if "error" not in x), {})
+    parts: List[Any] = [Text(f"Device {run['device']}; {run['inputs']}, batch {first.get('batch', '?')} x "
+                             f"{first.get('seq', '?')} tokens; generation {first.get('gen_tokens', 0)} new tokens "
+                             "after a 16-token prompt. Weights stored as "
+                             f"{_DN.get(run['stored_dtype'], run['stored_dtype'])}.", style="dim"), t]
+    for x in run["inference"]:
+        if "error" in x:
+            parts.append(Text(f"{_DN.get(x['compute_dtype'], x['compute_dtype'])}: {x['error']}", style="red"))
+    c = run.get("inference_compare")
+    if c and c.get("forward"):
+        rows = [(f"{_DN.get(c['other'], c['other'])} vs FP32, forward pass", _cmp_text(c["forward"]))]
+        if c.get("generate"):
+            rows.append((f"{_DN.get(c['other'], c['other'])} vs FP32, generation", _cmp_text(c["generate"])))
+        if c.get("load"):
+            rows.append((f"{_DN.get(c['other'], c['other'])} vs FP32, load", f"{c['load']['ratio']:.2f}x (one run)"))
+        parts += [Text(""), Text("Measured effect of the compute dtype (time ratio, lower is faster)", style="bold"),
+                  _kv(rows)]
+    return Panel(Group(*parts), title="[bold]Inference time", box=box.ROUNDED, expand=True)
+
+
+def _training(r: Dict[str, Any]) -> Panel:
+    run = r["run"]
+    t = Table(box=box.SIMPLE_HEAD, padding=(0, 1))
+    for c in ("Setup", "Forward", "Backward", "Optimizer", "Step (median, 95% CI)", "Tokens/s", "Memory added"):
+        t.add_column(c, justify="left" if c in ("Setup", "Step (median, 95% CI)") else "right", overflow="fold")
+    for x in run["training"]:
+        name = "FP32 weights" + (f" + autocast {_DN.get(x['autocast'], x['autocast'])}" if x.get("autocast") else "")
+        if "error" in x:
+            t.add_row(name, "", "", "", f"[red]failed: {x['error']}", "", "")
+            continue
+        t.add_row(name, f"{x['forward']['median'] * 1000:.1f} ms", f"{x['backward']['median'] * 1000:.1f} ms",
+                  f"{x['optimizer']['median'] * 1000:.1f} ms", _ci(x["step"]), f"{x['tokens_per_s']:,.0f}",
+                  human_bytes(x["memory_added_bytes"]))
+    first = next((x for x in run["training"] if "error" not in x), {})
+    parts: List[Any] = [Text(f"AdamW, batch {first.get('batch', '?')} x {first.get('seq', '?')} random tokens, "
+                             f"{first.get('steps', '?')} timed steps after one warm-up step, on {run['device']}.",
+                             style="dim"), t]
+    c = run.get("training_compare")
+    if c and c.get("step"):
+        parts += [_kv([(f"{c['other']} vs FP32, step", _cmp_text(c["step"]))])]
+    return Panel(Group(*parts), title="[bold]Training time", box=box.ROUNDED, expand=True)
+
+
+def _impact(r: Dict[str, Any]) -> Panel:
+    d = r["decode_impact"]
+    t = Table(box=box.SIMPLE_HEAD, padding=(0, 1))
+    for c in ("Phase", "Phase time", "Decode time", "Decode share", "Scenario"):
+        t.add_column(c, justify="right" if c in ("Phase time", "Decode time", "Decode share") else "left",
+                     overflow="fold")
+    for x in d["rows"]:
+        t.add_row(x["phase"], human_time(x["time_s"]), human_time(x["decode_s"]), f"{x['share_pct']:.1f}%", x["how"])
+    parts: List[Any] = [
+        Text(f"Decoding all stored weights to FP32 takes {human_time(d['decode_all_weights_s'])} "
+             f"({d['decode_source']}). Phase times are measured; shares are estimates for each scenario.",
+             style="dim"), t]
+    if d.get("measured_dtype_effect"):
+        c = d["measured_dtype_effect"]
+        parts.append(_kv([(f"Measured: computing in {_DN.get(c['other'], c['other'])} instead of decoding to FP32",
+                           _cmp_text(c["forward"]) + " forward-pass time")]))
+    return Panel(Group(*parts), title="[bold]How weight decoding affects inference and training",
+                 box=box.ROUNDED, expand=True)
+
+
+def _insights(r: Dict[str, Any]) -> Panel:
+    t = Table.grid(padding=(0, 1))
+    t.add_column()
+    t.add_column()
+    for x in r["insights"]:
+        t.add_row("[yellow]![/yellow]" if x["level"] == "warn" else "[cyan]•[/cyan]", x["text"])
+    return Panel(t, title="[bold]Insights", box=box.ROUNDED, expand=True)
+
+
 def render(report: Dict[str, Any], console: Console = None, max_layers: int = 40) -> None:
     console = console or Console()
     console.print(_overview(report))
@@ -340,4 +442,13 @@ def render(report: Dict[str, Any], console: Console = None, max_layers: int = 40
         console.print(_decode(report))
     if report.get("plugins"):
         console.print(_plugins(report))
+    run = report.get("run") or {}
+    if run.get("inference"):
+        console.print(_inference(report))
+    if run.get("training"):
+        console.print(_training(report))
+    if report.get("decode_impact"):
+        console.print(_impact(report))
+    if report.get("insights"):
+        console.print(_insights(report))
     console.print(Text(f"Done in {report['seconds']:.1f} s. Add --json for every number.", style="dim"))

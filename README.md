@@ -37,7 +37,7 @@ Optional extras go in square brackets, the same way for both options:
 | `gpu` | NVIDIA GPU monitoring | `pip install "inspectai[gpu] @ git+https://github.com/tahseenadit/inspectai.git"` | `pip install -e ".[gpu]"` |
 | `claude` | Claude API and Claude Agent SDK examples | `pip install "inspectai[claude] @ git+https://github.com/tahseenadit/inspectai.git"` | `pip install -e ".[claude]"` |
 | `openai` | OpenAI Agents SDK example | `pip install "inspectai[openai] @ git+https://github.com/tahseenadit/inspectai.git"` | `pip install -e ".[openai]"` |
-| `gguf`, `onnx`, `torch` | Reading more model formats with `inspectai model` | `pip install "inspectai[gguf,onnx] @ git+https://github.com/tahseenadit/inspectai.git"` | `pip install -e ".[gguf,onnx]"` |
+| `gguf`, `onnx`, `torch` | Reading more model formats with `inspectai model` (`torch` plus `pip install transformers` also enables `--run`) | `pip install "inspectai[gguf,onnx] @ git+https://github.com/tahseenadit/inspectai.git"` | `pip install -e ".[gguf,onnx]"` |
 | `hf` | `inspectai model gpt2`: download a model by its Hugging Face id | `pip install "inspectai[hf] @ git+https://github.com/tahseenadit/inspectai.git"` | `pip install -e ".[hf]"` |
 
 Several extras can be combined: `pip install -e ".[gpu,claude,gguf]"`.
@@ -336,6 +336,8 @@ inspectai model gpt2 --full                    # read and decode every weight, n
 | **Architecture** | Settings from `config.json` or the GGUF metadata (ONNX: producer, opset, operator counts), where the parameters are (embedding, attention, MLP, norm, head), a per-layer table, the largest tensors with their shapes, and the most common shapes. When the file also stores **buffers** (tensors that are not learned, such as GPT-2's causal attention masks in `h.N.attn.bias`, rotary caches, position ids, batch-norm running statistics), they get their own table and per-layer column, and are counted separately from the learned parameters. |
 | **Weights** | The learned weights after the model's own decoder: range, mean and standard deviation, zeros, outliers beyond 6σ, distinct values, and a value histogram. |
 | **Decoding speed** | For each storage type: the decoder used, million weights decoded per second, the time to decode all weights of that type, and whether throughput scales linearly. Then the total weights decoding time for the whole model. |
+| **Inference time, Training time, decode impact** | Only with `--run`; see [below](#inference-time-training-time-and-insights---run). |
+| **Insights** | Plain-language findings that apply to this model, such as dtype mismatches and overflow risks. |
 
 Sections only appear when the model has something for them. A model without quantization shows no code bits or decoder metadata. A format without a codebook shows no codebook.
 
@@ -378,6 +380,47 @@ So the sample is a scaled-down copy of the whole model. Percentages and the shap
 **What is left out.** Buffers (attention masks, rotary caches, position ids and the like, see the Architecture panel) and quantization metadata tensors (GPTQ/AWQ scales and zero points) are not part of the sample. Neither are weights whose storage type inspectai cannot decode (the panel says how many). Weights are always decoded with the model's own format first, so a Q4_K model is sampled as the values Q4_K decodes to.
 
 The **Decoding speed** panel does not use this sample. It times the first `--bench-weights` weights (default 1,000,000) of each storage type in file order.
+
+### Inference time, training time and insights (`--run`)
+
+Add `--run` to also **run the model** on this machine and measure how long inference and training take:
+
+```bash
+pip install torch transformers          # once; --run needs both
+inspectai model gpt2 --run
+inspectai model /path/to/model-folder --run --device cuda --batch 4 --seq 512
+```
+
+`--run` works for Hugging Face style models: safetensors or PyTorch weights with a `config.json` that transformers can load. GGUF, ONNX and NumPy files are not run (the report says so in Insights). Without `--run`, nothing is executed; if torch and transformers are installed, Insights reminds you that `--run` is available.
+
+It adds three panels:
+
+| Panel | What it measures |
+| --- | --- |
+| **Inference time** | For the dtype the weights are stored in (for example FP16) and for FP32: load time, forward-pass time over `--batch` x `--seq` random tokens (median with a 95% confidence interval), prefill tokens per second, generation tokens per second and ms per token (`--gen-tokens` new tokens, greedy), weights in memory and memory added. Then the measured effect of the compute dtype: the time ratio of the stored dtype against FP32, its 95% confidence interval, a Mann-Whitney p-value and whether the difference is statistically significant. |
+| **Training time** | AdamW training steps (`--train-steps`, after one warm-up step) split into forward, backward and optimizer time, tokens per second and memory, in FP32 and, when the weights are stored in FP16 or BF16, with autocast to that dtype (mixed precision). The two setups are compared the same way. `--no-train` skips it. |
+| **How weight decoding affects inference and training** | Puts the time to decode all stored weights (from the Decoding speed panel) next to the measured load, forward-pass, per-token and training-step times. Two cases: decoded **once at load**, which is what transformers does, and decoded **on every pass**, which is what on-the-fly dequantization does (llama.cpp, bitsandbytes, GPTQ kernels; for training, QLoRA-style decoding in both the forward and the backward pass). The phase times are measured; the shares for each case are estimates, and the panel says so. |
+
+An **Insights** panel is always shown. It turns the report into plain findings, only those that apply to the model, for example:
+
+- the weights are stored as FP16 but would be computed in FP32 (memory doubles, every weight is converted at load), or `config.json` names a different dtype than the file holds;
+- on this device FP16 compute was measurably slower than FP32 (common on CPUs), so decoding to FP32 at load is faster at the cost of memory, or the other way round on GPUs;
+- the largest weight would overflow FP16 (above 65,504), so a BF16 model should not be converted to FP16;
+- how much of the file is buffers or quantization metadata;
+- weights that could not be decoded, decoders that do not scale linearly, and whether FP32 inference or AdamW training would fit in this machine's RAM.
+
+Inputs are random token ids, because speed does not depend on what the tokens say. Timings depend on the machine, its load and the library versions; the confidence intervals show how stable they were. Load time is a single run, so treat it as rough.
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `--run` | | Run the model to measure inference and training time. |
+| `--device` | auto | `cpu`, `cuda`, `mps`, or `auto` (CUDA, then Apple MPS, then CPU). |
+| `--batch` | 1 | Sequences per forward pass and training step. |
+| `--seq` | 128 | Tokens per sequence (capped at the model's maximum). |
+| `--gen-tokens` | 32 | New tokens per generation run. |
+| `--run-repeat` | 10 | Timed forward passes per dtype. |
+| `--train-steps` | 5 | Timed training steps per setup. |
+| `--no-train` | | Skip the training measurement. |
 
 ### Time your own codec (optional)
 

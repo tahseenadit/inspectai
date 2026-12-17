@@ -681,7 +681,10 @@ def cmd_model(args: argparse.Namespace) -> int:
     try:
         report = inspect(model, sample=args.sample, full=args.full, bench_weights=args.bench_weights,
                          repeat=args.repeat, bench=not args.no_bench, codec_files=args.codec,
-                         top=args.top, progress=progress)
+                         top=args.top, progress=progress, run=args.run,
+                         run_options={"device": args.device, "batch": args.batch, "seq": args.seq,
+                                      "gen_tokens": args.gen_tokens, "repeat": args.run_repeat,
+                                      "train": not args.no_train, "train_steps": args.train_steps})
     except (ValueError, OSError) as exc:
         if status is not None:
             status.stop()
@@ -765,6 +768,15 @@ def build_parser() -> argparse.ArgumentParser:
     md.add_argument("--no-bench", action="store_true", help="skip the decode speed test")
     md.add_argument("--top", type=int, default=15, help="largest tensors to list (default 15)")
     md.add_argument("--max-layers", type=int, default=40, help="layers to show before folding the table")
+    md.add_argument("--run", action="store_true",
+                    help="also run the model (needs torch and transformers) to measure inference and training time")
+    md.add_argument("--device", default="auto", help="where to run with --run: auto, cpu, cuda or mps (default auto)")
+    md.add_argument("--batch", type=int, default=1, help="batch size for --run (default 1)")
+    md.add_argument("--seq", type=int, default=128, help="tokens per sequence for --run (default 128)")
+    md.add_argument("--gen-tokens", type=int, default=32, help="tokens to generate per run for --run (default 32)")
+    md.add_argument("--run-repeat", type=int, default=10, help="timed forward passes per dtype for --run (default 10)")
+    md.add_argument("--train-steps", type=int, default=5, help="timed training steps for --run (default 5)")
+    md.add_argument("--no-train", action="store_true", help="with --run, skip the training measurement")
     md.set_defaults(func=cmd_model)
 
     lg = sub.add_parser("lineage", help="record and show which agent called which, with what data")

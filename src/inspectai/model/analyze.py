@@ -84,7 +84,7 @@ def _human_arch(meta: Dict[str, Any], fmt: str) -> Dict[str, Any]:
     if cfg:
         keys = ["model_type", "architectures", "hidden_size", "num_hidden_layers", "num_attention_heads",
                 "num_key_value_heads", "intermediate_size", "vocab_size", "max_position_embeddings",
-                "torch_dtype", "n_embd", "n_layer", "n_head", "n_positions", "num_experts",
+                "torch_dtype", "dtype", "n_embd", "n_layer", "n_head", "n_positions", "num_experts",
                 "num_local_experts", "num_experts_per_tok", "quantization_config"]
         for k in keys:
             if k in cfg:
@@ -366,7 +366,8 @@ def value_stats(v: np.ndarray) -> Dict[str, Any]:
 
 def inspect(model: Model, *, sample: int = 20_000_000, full: bool = False, bench_weights: int = 1_000_000,
             repeat: int = 7, bench: bool = True, codec_files: Optional[List[str]] = None,
-            top: int = 15, progress: Progress = None) -> Dict[str, Any]:
+            top: int = 15, progress: Progress = None, run: bool = False,
+            run_options: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     t0 = time.perf_counter()
     report: Dict[str, Any] = {
         "model": {"path": model.path, "format": model.format, "files": len(model.files), "notes": model.notes},
@@ -430,6 +431,21 @@ def inspect(model: Model, *, sample: int = 20_000_000, full: bool = False, bench
             "codecs": [C.bench_plugin(C.load_codec_file(f), x, repeat, int(per_weight * x.size), params)
                        for f in codec_files],
         }
+    from . import insights as I
+    from . import runtime as R
+
+    can_run, why = R.available(model)
+    if run and can_run:
+        report["run"] = R.run(model, progress=progress, **(run_options or {}))
+    elif run:
+        report["run_unavailable"] = why
+    elif can_run:
+        report["run_hint"] = ("Add --run to measure inference and training time on this machine "
+                              "(torch and transformers are installed).")
+    impact = I.decode_impact(report)
+    if impact:
+        report["decode_impact"] = impact
+    report["insights"] = I.insights(report)
     report["seconds"] = time.perf_counter() - t0
     return report
 
