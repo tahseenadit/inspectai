@@ -116,9 +116,30 @@ Which functions count as agents:
   async def plan(goal): ...
   ```
 
-An agent's name is its `name` attribute if it has one, otherwise its class name. Arguments and results are shortened with `reprlib` (`--max-len`, default 200 characters). The parent of each call is tracked with a context variable, so it stays right across `asyncio.gather`, tasks, threads and `ThreadPoolExecutor`.
+#### What gets recorded, in plain words
 
-To record without changing how you start your program, use the start-up hook: `inspectai lineage watch -a PATTERN` records every Python process in the environment (only processes that actually call an agent leave a run file), and `inspectai lineage unwatch` turns it off.
+While your agent program runs, inspectai writes down every agent call it watches: which agent was called, with what inputs, what it returned (or the error it raised), when it started, how long it took, and **who called it**. Put together, that is a family tree of calls.
+
+- **The agent's name.** If the agent object has a `name` attribute, that is used; otherwise its class name, such as `ResearchAgent`.
+- **Long inputs and outputs are shortened.** An input can be huge, such as a whole document or a long prompt, so each text is cut to 200 characters in the record: the start and the end are kept and the middle becomes `...`. Long lists and dicts keep their first 8 items. Pass `--max-len 1000` to keep more. Your program itself still gets the full values; only the record is shortened.
+- **The parent is always right, even when things run at the same time.** "Parent" means the call that started this one: if `plan()` calls `search()`, `plan` is the parent of `search`. Agent programs often run several things at once (`asyncio.gather`, asyncio tasks, threads, `ThreadPoolExecutor`), and a simple tracker would mix up who called whom. inspectai keeps a separate note for each thing running in parallel (a Python *context variable*), so each call is attached to the call that really started it.
+
+#### Record without changing how you start your program
+
+Normally you start a program through `inspectai lineage run` to record it. If you would rather keep starting it the usual way (`python app.py`, your web server, a test runner), switch on the start-up hook once:
+
+```bash
+inspectai lineage watch                      # record the default agent methods (*Agent.run, invoke, ...)
+inspectai lineage watch -a "*Planner.plan"   # also record functions that match your own pattern
+python app.py                                # run your program as usual
+inspectai lineage show                       # see the tree of the latest run
+inspectai lineage unwatch                    # switch recording off again
+```
+
+- From then on, **every Python program you start in this Python environment** (the virtual environment inspectai is installed in) is recorded. Programs in other environments are not affected.
+- **What is recorded** is the same as above: the default agent methods (`run`, `arun`, `invoke`, `ainvoke`, `step`, `__call__` on classes whose name ends in `Agent`), functions marked with `@inspectai.agent`, and anything matching the `-a PATTERN` options you add. `-a` is optional and can be repeated; `--no-defaults` records only your patterns.
+- **Programs that never call an agent leave nothing behind**, so running other scripts does not fill the disk with empty records. Only real agent runs are saved.
+- `inspectai lineage unwatch` switches it off. Your agent patterns are forgotten; the hook file itself stays but does nothing (see Uninstalling).
 
 Try it on the included demo, an orchestrator that calls a researcher and a writer with mock data and no real model:
 
