@@ -313,38 +313,50 @@ def weight_values(model: Model, sample: int, full: bool, progress: Progress = No
     if not tensors:
         return np.zeros(0, np.float32), info
     whole = full or total <= sample
-    parts = []
+    wants = [t.params if whole else max(1, int(round(sample * t.params / total))) for t in tensors]
+    vals = np.empty(sum(wants), dtype=np.float32)  # one buffer: no second copy when joining tensors
+    pos = 0
     t0 = time.perf_counter()
-    for i, t in enumerate(tensors):
+    for i, (t, want) in enumerate(zip(tensors, wants)):
         if progress and i % 25 == 0:
             progress(f"decoding weights {i + 1}/{len(tensors)}")
-        if whole:
-            parts.append(np.asarray(t.values(), dtype=np.float32))
-        else:
-            parts.append(_sample_tensor(t, max(1, int(round(sample * t.params / total)))).astype(np.float32))
-    vals = np.concatenate(parts)
+        part = np.asarray(t.values() if whole else _sample_tensor(t, want), dtype=np.float32).reshape(-1)
+        vals[pos:pos + part.size] = part
+        pos += part.size
+    vals = vals[:pos]
     info.update({"weights": int(vals.size), "all": whole, "seconds": time.perf_counter() - t0})
     return vals, info
 
 
 def value_stats(v: np.ndarray) -> Dict[str, Any]:
-    v = v[np.isfinite(v)]
+    """Statistics of the values. Sorts v in place (to count distinct values) to avoid copying it."""
+    finite = np.isfinite(v)
+    if not finite.all():
+        v = v[finite]
+    del finite
     if v.size == 0:
         return {}
     mean = float(v.mean(dtype=np.float64))
     std = float(v.std(dtype=np.float64))
-    edges = [-np.inf, -6, -4, -3, -2, -1.5, -1, -0.5, 0, 0.5, 1, 1.5, 2, 3, 4, 6, np.inf]
-    z = (v - mean) / std if std > 0 else np.zeros_like(v)
-    counts, _ = np.histogram(z, bins=edges)
+    sig = [-np.inf, -6, -4, -3, -2, -1.5, -1, -0.5, 0, 0.5, 1, 1.5, 2, 3, 4, 6, np.inf]
+    if std > 0:
+        counts, _ = np.histogram(v, bins=[mean + k * std for k in sig])
+    else:
+        counts = np.zeros(len(sig) - 1, dtype=np.int64)
+        counts[len(counts) // 2] = v.size
     labels = ["< -6σ", "-6..-4σ", "-4..-3σ", "-3..-2σ", "-2..-1.5σ", "-1.5..-1σ", "-1..-0.5σ", "-0.5..0σ",
               "0..0.5σ", "0.5..1σ", "1..1.5σ", "1.5..2σ", "2..3σ", "3..4σ", "4..6σ", "> 6σ"]
+    vmin, vmax = float(v.min()), float(v.max())
+    zeros = int(np.count_nonzero(v == 0))
+    v.sort()
+    distinct = int(np.count_nonzero(v[1:] != v[:-1])) + 1
     return {
         "weights": int(v.size),
-        "min": float(v.min()), "max": float(v.max()), "mean": mean, "std": std,
-        "abs_max": float(np.abs(v).max()),
-        "zero_fraction": float(np.count_nonzero(v == 0) / v.size),
-        "outlier_fraction_6sigma": float(np.count_nonzero(np.abs(z) > 6) / v.size),
-        "distinct_values": int(np.unique(v[: 2_000_000]).size),
+        "min": vmin, "max": vmax, "mean": mean, "std": std,
+        "abs_max": max(abs(vmin), abs(vmax)),
+        "zero_fraction": zeros / v.size,
+        "outlier_fraction_6sigma": float((counts[0] + counts[-1]) / v.size),
+        "distinct_values": distinct,
         "histogram_sigma": dict(zip(labels, (int(c) for c in counts))),
     }
 

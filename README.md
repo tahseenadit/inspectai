@@ -368,6 +368,13 @@ To stay fast on big models, the **Weights** panel does not read every weight. It
 
 So the sample is a scaled-down copy of the whole model. Percentages and the shape of the distribution come out almost the same as a full read. The exact minimum and maximum, very rare outliers and the count of distinct values can differ a little, because some values are never read. Use `--full` when you need those exact.
 
+**`--full` and `--sample N`.** `--full` works on a model of any size:
+
+- **20M learned weights or fewer:** every weight is already read, so `--full` gives the same statistics. It still adds a measured total decoding time.
+- **More than 20M, like GPT-2's 124M:** with `--full`, every weight is read and you get exact statistics, plus a measured total decoding time (every weight decoded once) next to the projected one. It takes longer and uses more memory on big models, because all decoded values are held in memory as FP32 at once: 4 bytes per weight (about 500 MB for GPT-2, 32 GB for an 8B model), on top of the model file pages the operating system caches while reading. In a test, a GPT-2-sized model (124M weights, 523 MB file) took about 4 s and peaked at about 1.5 GB with `--full`, against 0.5 s and 280 MB with the default sample. Check your free RAM before using `--full` on a large model.
+
+`--sample N` lets you choose a size in between, such as `--sample 50000000` (200 MB for the values).
+
 **What is left out.** Buffers (attention masks, rotary caches, position ids and the like, see the Architecture panel) and quantization metadata tensors (GPTQ/AWQ scales and zero points) are not part of the sample. Neither are weights whose storage type inspectai cannot decode (the panel says how many). Weights are always decoded with the model's own format first, so a Q4_K model is sampled as the values Q4_K decodes to.
 
 The **Decoding speed** panel does not use this sample. It times the first `--bench-weights` weights (default 1,000,000) of each storage type in file order.
@@ -400,8 +407,8 @@ It appears in a separate **Your codecs** panel: bits per weight, saving against 
 | --- | --- | --- |
 | `--json` | | Print the whole report as JSON instead of the panels. |
 | `--save FILE` | | Also write the JSON report to a file. |
-| `--sample N` | 20,000,000 | Weights sampled for the Weights panel. |
-| `--full` | | Read and decode every weight; also reports the measured total decoding time. |
+| `--sample N` | 20,000,000 | Weights sampled for the Weights panel. Choose a size in between the default and a full read, such as `--sample 50000000`. |
+| `--full` | | Read and decode every weight: exact statistics, plus a measured total decoding time next to the projected one. Takes longer and uses more memory on big models. |
 | `--bench-weights N` | 1,000,000 | Weights per storage type in the speed test. |
 | `--repeat R` | 7 | Decode runs; the median is shown. |
 | `--codec FILE.py` | | Also time your own codec (repeatable). |
