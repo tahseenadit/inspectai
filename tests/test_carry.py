@@ -18,14 +18,16 @@ def test_roundtrip_and_compression():
 def test_size_cap_is_respected():
     p = Payload("big", budget=4096)
     parent = p.begin("orchestrator", None, "start")
-    for i in range(400):
+    # 800 entries: their random ids alone are too much to fit in 4 KB even compressed. (With 400,
+    # Windows' coarse clock gave every entry the same timestamps, which compressed well enough to fit.)
+    for i in range(800):
         e = p.begin(f"agent-{i}", parent, f"input {i} " + "y" * 200)
         p.end(e, result="z" * 200)
     encoded = p.encode()
     assert len(encoded) <= 4096
     back = Payload.decode(encoded)
     assert parent in back.entries  # the root survives
-    assert back.dropped > 0 and len(back.entries) + back.dropped == 401
+    assert back.dropped > 0 and len(back.entries) + back.dropped == 801
 
 
 def test_merge_keeps_finished_versions_and_shifts_time():
