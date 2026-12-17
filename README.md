@@ -409,6 +409,35 @@ An **Insights** panel is always shown. It turns the report into plain findings, 
 - how much of the file is buffers or quantization metadata;
 - weights that could not be decoded, decoders that do not scale linearly, and whether FP32 inference or AdamW training would fit in this machine's RAM.
 
+#### Every insight check
+
+Insights are rule-based checks written in [`src/inspectai/model/insights.py`](src/inspectai/model/insights.py), not AI-generated text. Each check reads numbers that inspectai measured for the model you are inspecting, and its sentence appears only when its condition is true. The numbers in the sentence come from that model, so the panel adapts to any model, but it only knows the checks below: a quirk that no check covers is not flagged.
+
+"All formats" means safetensors, GGUF, ONNX, PyTorch and NumPy files; a check still fires only if that format has what it looks at.
+
+| Check | Looks at | Fires when | Formats | Needs `--run` |
+| --- | --- | --- | --- | --- |
+| Stored dtype differs from config | Main storage type of the learned weights, and `torch_dtype` / `dtype` in `config.json` | The file's main type (F32, F16 or BF16) is not the dtype the config names | Models with a `config.json` (Hugging Face folders) | No |
+| Stored as FP16 / BF16 | Main storage type | Most learned weights are F16 or BF16: says what computing in FP32 would cost (memory doubles, every weight converted at load) | All formats | No |
+| BF16 weights too big for FP16 | Main storage type and the largest weight read | Weights are BF16 and the largest one is above 65,504, FP16's maximum | All formats | No |
+| Stored as FP32 | Main storage type and weight bytes | Most learned weights are F32: says the file size at BF16 or FP16 | All formats | No |
+| FP32 weights fit in FP16 | Main storage type and the largest weight read | Weights are F32: says whether the largest weight fits FP16's range (a warning when it does not) | All formats | No |
+| Buffers in the file | Buffers found (attention masks, rotary caches, position ids, batch-norm statistics) | The file stores any buffers: gives their share of the file | All formats | No |
+| Quantization metadata | GPTQ/AWQ scales, zero points, `g_idx` and similar tensors | The file has any: gives their share of the file | Mostly safetensors (GPTQ/AWQ), ONNX (DequantizeLinear inputs) | No |
+| Weights not decoded | Storage types inspectai could not decode | Any storage type was skipped (for example packed GPTQ weights, or K-quants without the `gguf` package) | All formats | No |
+| Decoding does not scale linearly | Linear-scaling test in Decoding speed | A storage type holding more than 5% of the weights is not linear (throughput at N outside 0.85x to 1.15x of N/8) | All formats the decode test ran on | No |
+| FP32 inference may not fit in RAM | Parameter count and this machine's RAM | FP32 weights (4 bytes per weight) would need more than 70% of RAM | All formats | No |
+| AdamW training may not fit in RAM | Parameter count and RAM | Training was measured and FP32 AdamW (about 16 bytes per weight) would need more than 70% of RAM | Hugging Face style | Yes |
+| Compute dtype effect on inference | Forward-pass times in the stored dtype vs FP32 | Both were measured: says which was faster, by how much, with the 95% CI and p-value, and what that means (keep stored dtype, or decode to FP32 for speed) | Hugging Face style | Yes |
+| Inference failed in a dtype | Errors from the inference run | A dtype could not run on this device (for example an FP16 op missing on CPU) | Hugging Face style | Yes |
+| Mixed-precision training effect | Training-step times FP32 vs autocast | Both were measured: ratio, 95% CI, p-value, significance | Hugging Face style, stored as FP16/BF16 | Yes |
+| Decode share of load time | Decode time vs measured load time | Inference was measured: what share of the load decoding the weights is | Hugging Face style | Yes |
+| On-the-fly decoding would be costly | Decode time vs measured forward-pass time | Inference was measured and per-pass decoding would take more than 20% of a pass | Hugging Face style | Yes |
+| Not measured | Why `--run` could not run the model | `--run` was given but the model cannot run here (format, no `config.json`, torch/transformers missing) | All formats | Given, but unavailable |
+| `--run` is available | Whether the model could be run | `--run` was not given, and torch and transformers are installed and the model can run | Hugging Face style | No |
+
+Two notes. The largest weight comes from the Weights panel's sample unless you pass `--full`, so the FP16-range checks are exact only with `--full` (a sample can miss a rare outlier). And the measured checks reflect this machine: FP16 is often slower than FP32 on a CPU and faster on a GPU, so run with `--device` set to where the model will actually run.
+
 Inputs are random token ids, because speed does not depend on what the tokens say. Timings depend on the machine, its load and the library versions; the confidence intervals show how stable they were. Load time is a single run, so treat it as rough.
 
 | Option | Default | What it does |
