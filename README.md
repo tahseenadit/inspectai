@@ -13,34 +13,36 @@ As soon as execution reaches line 120, a new terminal window shows the process's
 
 ## Install
 
-inspectai is **not on PyPI yet**, so `pip install inspectai` will not find it. Install it from GitHub or from a clone. It needs Python 3.10 or newer.
+On PyPI the package is called **`inspectai-cli`** (the name `inspectai` is too close to an unrelated project, `inspect-ai`). The command you run and the Python import are still `inspectai`. It needs Python 3.10 or newer.
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
-python -m pip install --upgrade pip                   # old pip versions can fail on this project's packaging
-
-# Option 1: straight from GitHub
-pip install "git+https://github.com/tahseenadit/inspectai.git"
-
-# Option 2: from a clone (editable, picks up your changes)
-git clone https://github.com/tahseenadit/inspectai.git
-cd inspectai
-pip install -e .
-
+python -m pip install --upgrade pip
+pip install inspectai-cli
 inspectai --version   # check it worked
 ```
 
-Optional extras go in square brackets, the same way for both options:
+Optional extras go in square brackets:
 
-| Extra | For | From GitHub | From a clone |
-| --- | --- | --- | --- |
-| `gpu` | NVIDIA GPU monitoring | `pip install "inspectai[gpu] @ git+https://github.com/tahseenadit/inspectai.git"` | `pip install -e ".[gpu]"` |
-| `claude` | Claude API and Claude Agent SDK examples | `pip install "inspectai[claude] @ git+https://github.com/tahseenadit/inspectai.git"` | `pip install -e ".[claude]"` |
-| `openai` | OpenAI Agents SDK example | `pip install "inspectai[openai] @ git+https://github.com/tahseenadit/inspectai.git"` | `pip install -e ".[openai]"` |
-| `gguf`, `onnx`, `torch` | Reading more model formats with `inspectai model` (`torch` plus `pip install transformers` also enables `--run`) | `pip install "inspectai[gguf,onnx] @ git+https://github.com/tahseenadit/inspectai.git"` | `pip install -e ".[gguf,onnx]"` |
-| `hf` | `inspectai model gpt2`: download a model by its Hugging Face id | `pip install "inspectai[hf] @ git+https://github.com/tahseenadit/inspectai.git"` | `pip install -e ".[hf]"` |
+| Extra | For | Install |
+| --- | --- | --- |
+| `gpu` | NVIDIA GPU monitoring | `pip install "inspectai-cli[gpu]"` |
+| `claude` | Claude API and Claude Agent SDK examples | `pip install "inspectai-cli[claude]"` |
+| `openai` | OpenAI Agents SDK example | `pip install "inspectai-cli[openai]"` |
+| `gguf`, `onnx`, `torch` | Reading more model formats with `inspectai model` (`torch` plus `pip install transformers` also enables `--run`) | `pip install "inspectai-cli[gguf,onnx]"` |
+| `hf` | `inspectai model gpt2`: download a model by its Hugging Face id | `pip install "inspectai-cli[hf]"` |
 
-Several extras can be combined: `pip install -e ".[gpu,claude,gguf]"`.
+Several extras can be combined: `pip install "inspectai-cli[gpu,claude,gguf]"`.
+
+**Latest code, or working on inspectai itself.** Install from GitHub, or from a clone in editable mode (changes to the code take effect without reinstalling):
+
+```bash
+pip install "git+https://github.com/tahseenadit/inspectai.git"       # latest main
+
+git clone https://github.com/tahseenadit/inspectai.git
+cd inspectai
+pip install -e ".[dev]"                                              # extras work the same: -e ".[claude]"
+```
 
 ## How it works
 
@@ -246,16 +248,16 @@ Both Claude examples call the real Claude API, which needs a key:
 1. Create one at [console.anthropic.com](https://console.anthropic.com/) under **API keys** (the Console is separate from a claude.ai chat subscription; API use is billed there).
 2. Put it in your shell before running an example: `export ANTHROPIC_API_KEY=sk-ant-...` (Windows PowerShell: `$env:ANTHROPIC_API_KEY="sk-ant-..."`). To keep it across terminals, add that line to `~/.zshrc` or `~/.bashrc`.
 
-`pip install -e ".[claude]"` installs the Python packages only; it does not set up a key.
+`pip install "inspectai-cli[claude]"` installs the Python packages only; it does not set up a key.
 
-**Optional, without a key: the `ant` command-line tool.** `ant` is Anthropic's separate CLI, not a Python package, so pip does not install it (that is why `zsh: command not found: ant` happens). Install it with Homebrew on macOS, `brew install anthropics/tap/ant`, or from [its releases](https://github.com/anthropics/anthropic-cli/releases) on Linux, then run `ant auth login` to sign in with your Console account in the browser. The Anthropic Python SDK (version 2.x, which `.[claude]` installs) and the Claude Agent SDK pick up that sign-in automatically. If `ANTHROPIC_API_KEY` is also set, the key wins.
+**Optional, without a key: the `ant` command-line tool.** `ant` is Anthropic's separate CLI, not a Python package, so pip does not install it (that is why `zsh: command not found: ant` happens). Install it with Homebrew on macOS, `brew install anthropics/tap/ant`, or from [its releases](https://github.com/anthropics/anthropic-cli/releases) on Linux, then run `ant auth login` to sign in with your Console account in the browser. The Anthropic Python SDK (version 2.x, which `inspectai-cli[claude]` installs) and the Claude Agent SDK pick up that sign-in automatically. If `ANTHROPIC_API_KEY` is also set, the key wins.
 
 ### Claude API (Anthropic Python SDK)
 
 [`claude_api_agents.py`](examples/real_agents/claude_api_agents.py): an orchestrator calls a researcher twice and then a writer. Each agent makes a real call to Claude (`claude-opus-5-5`).
 
 ```bash
-pip install -e ".[claude]"    # from your inspectai clone, see Install
+pip install "inspectai-cli[claude]"
 export ANTHROPIC_API_KEY=sk-ant-...   # your key, see "Claude API key" below
 cd examples/real_agents
 inspectai lineage run -a "*Messages.create=claude call" claude_api_agents.py
@@ -287,7 +289,7 @@ options = ClaudeAgentOptions(agents={...}, hooks=lineage_hooks(name="orchestrato
 ```
 
 ```bash
-pip install -e ".[claude]"    # from your inspectai clone, see Install
+pip install "inspectai-cli[claude]"
 export ANTHROPIC_API_KEY=sk-ant-...   # your key, see "Claude API key" below
 cd examples/real_agents
 inspectai lineage run claude_agent_sdk_agents.py
@@ -306,7 +308,7 @@ openai_agents.install(model_calls=True)   # model_calls: also show each model re
 ```
 
 ```bash
-pip install -e ".[openai]"    # from your inspectai clone, see Install
+pip install "inspectai-cli[openai]"
 export OPENAI_API_KEY=...
 inspectai lineage run openai_agents_sdk.py
 ```
@@ -352,7 +354,7 @@ inspectai model PATH
 **1. A Hugging Face model id: use this when the model is on Hugging Face and you have not downloaded it.**
 
 ```bash
-pip install -e ".[hf]"                                          # once: installs huggingface_hub
+pip install "inspectai-cli[hf]"                                 # once: installs huggingface_hub
 inspectai model gpt2                                            # downloads, then inspects
 inspectai model gpt2 --codec examples/models/my_codec.py        # same, and also times your codec
 inspectai model meta-llama/Llama-3.2-1B                         # any id from huggingface.co (gated models need `hf auth login`)
@@ -572,7 +574,7 @@ It appears in a separate **Your codecs** panel: bits per weight, saving against 
 ```bash
 inspectai clear --events --unhook
 inspectai lineage unwatch
-pip uninstall inspectai
+pip uninstall inspectai-cli
 ```
 
 If you uninstall first, the leftover `inspectai-hook.pth` file does nothing and prints nothing; you can delete it from site-packages by hand.

@@ -4,7 +4,7 @@ Codex runs as its own program; inspectai reads its `codex exec --json` events
 and records each command, file change and message under the Codex node.
 
     npm install -g @openai/codex   # then sign in: codex login
-    pip install inspectai
+    pip install inspectai-cli
     inspectai lineage run codex_agent.py
 """
 

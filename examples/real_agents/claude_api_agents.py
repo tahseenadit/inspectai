@@ -3,7 +3,7 @@
 An orchestrator asks a researcher for notes on each topic, then a writer for
 the brief. Every agent is a real Claude call.
 
-    pip install anthropic inspectai
+    pip install anthropic inspectai-cli
     export ANTHROPIC_API_KEY=sk-ant-...   # key from console.anthropic.com (or `ant auth login`, see README)
     inspectai lineage run -a "*Messages.create=claude call" claude_api_agents.py
 """

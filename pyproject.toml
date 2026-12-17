@@ -3,7 +3,7 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "inspectai"
+name = "inspectai-cli"
 version = "0.1.0"
 description = "Watch CPU, memory and GPU usage of chosen lines of Python, trace which AI agent called which, and inspect model files, from the command line."
 readme = "README.md"
