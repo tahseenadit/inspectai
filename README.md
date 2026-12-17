@@ -586,6 +586,16 @@ pytest
 
 Tests run on Python 3.10 to 3.13 on Linux, macOS and Windows (see `.github/workflows/ci.yml`).
 
+## Contributing
+
+inspectai is open source, and contributions are welcome: bug reports, ideas, documentation and code.
+
+- **Found a bug or want a feature?** Open an issue at [github.com/tahseenadit/inspectai/issues](https://github.com/tahseenadit/inspectai/issues) with the command you ran, what happened, and the output of `inspectai doctor`.
+- **Want to change something?** Fork the repository, make the change on a branch with tests (`pip install -e ".[dev]"`, then `pytest`), update this README if the behaviour changes, and open a pull request. For bigger changes, open an issue first so the approach can be agreed.
+- **Looking for a place to start?** Support for another model format or quantization type, a new insight check, lineage hooks for queues like Celery or Kafka, or AMD and Apple GPU metrics.
+
+[CONTRIBUTING.md](CONTRIBUTING.md) has the full guide: setup, how to test without a GPU, network or API key, where each part of the code lives, and the style rules.
+
 ## License
 
-MIT
+MIT, see [LICENSE](LICENSE). Contributions are accepted under the same license.
