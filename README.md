@@ -3,7 +3,6 @@
 Watch **CPU, memory and GPU usage while specific lines of a Python file run**, live, in a separate terminal window.
 
 ```bash
-pip install inspectai            # add [gpu] for NVIDIA GPUs: pip install "inspectai[gpu]"
 inspectai watch 120 135 train.py # lines 120 to 135 of train.py
 python train.py                  # run your script exactly as you normally would
 ```
@@ -11,6 +10,36 @@ python train.py                  # run your script exactly as you normally would
 As soon as execution reaches line 120, a new terminal window shows the process's CPU, memory (RSS) and GPU usage, updating every 0.1 s, until execution leaves line 135. When it leaves, you get a summary: time spent in the lines, average and peak CPU, peak memory and how much memory the lines added, and peak GPU memory.
 
 ![inspectai viewer window](docs/screenshot.png)
+
+## Install
+
+inspectai is **not on PyPI yet**, so `pip install inspectai` will not find it. Install it from GitHub or from a clone. It needs Python 3.10 or newer.
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
+python -m pip install --upgrade pip                   # old pip versions can fail on this project's packaging
+
+# Option 1: straight from GitHub
+pip install "git+https://github.com/tahseenadit/inspectai.git"
+
+# Option 2: from a clone (editable, picks up your changes)
+git clone https://github.com/tahseenadit/inspectai.git
+cd inspectai
+pip install -e .
+
+inspectai --version   # check it worked
+```
+
+Optional extras go in square brackets, the same way for both options:
+
+| Extra | For | From GitHub | From a clone |
+| --- | --- | --- | --- |
+| `gpu` | NVIDIA GPU monitoring | `pip install "inspectai[gpu] @ git+https://github.com/tahseenadit/inspectai.git"` | `pip install -e ".[gpu]"` |
+| `claude` | Claude API and Claude Agent SDK examples | `pip install "inspectai[claude] @ git+https://github.com/tahseenadit/inspectai.git"` | `pip install -e ".[claude]"` |
+| `openai` | OpenAI Agents SDK example | `pip install "inspectai[openai] @ git+https://github.com/tahseenadit/inspectai.git"` | `pip install -e ".[openai]"` |
+| `gguf`, `onnx`, `torch` | Reading more model formats with `inspectai model` | `pip install "inspectai[gguf,onnx] @ git+https://github.com/tahseenadit/inspectai.git"` | `pip install -e ".[gguf,onnx]"` |
+
+Several extras can be combined: `pip install -e ".[gpu,claude,gguf]"`.
 
 ## How it works
 
@@ -50,7 +79,7 @@ Environment variables: `INSPECTAI_HOME` (data directory), `INSPECTAI_DISABLE=1` 
 * **Usage is per process, not per line.** psutil and NVML report what the whole process is using. While the lines run, that is mostly them, but other threads in the same process are included.
 * **Sampling resolution is 0.1 s.** Lines that finish faster still get an accurate duration, but CPU and memory are only as good as the samples around them. Short memory spikes between samples are missed (the peak is the highest sample).
 * **Busy pure-Python code delays samples.** The sampler is a thread in your process, so it needs the GIL. When the watched lines run a tight pure-Python loop, samples may arrive every 0.2 to 0.4 s instead of every 0.1 s. Durations and the average CPU in the summary stay accurate because they are measured from timestamps and CPU-time counters, not from the number of samples. NumPy, PyTorch and other C or GPU code release the GIL and are not affected.
-* **GPU support is NVIDIA only**, through NVML (`pip install "inspectai[gpu]"`). GPU utilization is per device (NVML does not split it by process); GPU memory is per process where the driver reports it. If PyTorch is already using CUDA, the memory held by its allocator is shown as well. AMD and Apple GPUs are not supported yet.
+* **GPU support is NVIDIA only**, through NVML (the `gpu` extra, see [Install](#install)). GPU utilization is per device (NVML does not split it by process); GPU memory is per process where the driver reports it. If PyTorch is already using CUDA, the memory held by its allocator is shown as well. AMD and Apple GPUs are not supported yet.
 * **Python only.** The start-up hook runs in the Python environment inspectai is installed in. Install inspectai in the same virtualenv or conda env as your script. Python started with `-S` skips `.pth` hooks; use `inspectai run` there.
 * **Python 3.10 and 3.11 are slower.** They have no `sys.monitoring`, so `sys.settrace` is used. It can make tight pure-Python loops in the watched file several times slower (C and GPU code is unaffected), and it cannot be combined with debuggers or coverage, which use the same hook.
 * **Other tracing tools.** On 3.12+ inspectai takes its own `sys.monitoring` tool id, so it works next to debuggers and coverage; when it re-arms silenced lines it calls `sys.monitoring.restart_events()`, which also re-arms events those tools had silenced (harmless but slightly more work for them).
@@ -171,7 +200,7 @@ What inspectai can see depends on where the agents run:
 [`claude_api_agents.py`](examples/real_agents/claude_api_agents.py): an orchestrator calls a researcher twice and then a writer. Each agent makes a real call to Claude (`claude-opus-5-5`).
 
 ```bash
-pip install "inspectai[claude]"
+pip install -e ".[claude]"    # from your inspectai clone, see Install
 ant auth login                      # or: export ANTHROPIC_API_KEY=...
 cd examples/real_agents
 inspectai lineage run -a "*Messages.create=claude call" claude_api_agents.py
@@ -203,7 +232,7 @@ options = ClaudeAgentOptions(agents={...}, hooks=lineage_hooks(name="orchestrato
 ```
 
 ```bash
-pip install "inspectai[claude]"
+pip install -e ".[claude]"    # from your inspectai clone, see Install
 ant auth login                      # or: export ANTHROPIC_API_KEY=...
 inspectai lineage run claude_agent_sdk_agents.py
 ```
@@ -221,7 +250,7 @@ openai_agents.install(model_calls=True)   # model_calls: also show each model re
 ```
 
 ```bash
-pip install "inspectai[openai]"
+pip install -e ".[openai]"    # from your inspectai clone, see Install
 export OPENAI_API_KEY=...
 inspectai lineage run openai_agents_sdk.py
 ```
@@ -240,7 +269,7 @@ answer = run_codex("Summarize this repository", cwd="path/to/repo", args=["--ski
 
 ```bash
 npm install -g @openai/codex && codex login
-pip install inspectai
+# inspectai installed as in the Install section
 inspectai lineage run codex_agent.py
 ```
 
