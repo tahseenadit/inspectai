@@ -38,6 +38,7 @@ Optional extras go in square brackets, the same way for both options:
 | `claude` | Claude API and Claude Agent SDK examples | `pip install "inspectai[claude] @ git+https://github.com/tahseenadit/inspectai.git"` | `pip install -e ".[claude]"` |
 | `openai` | OpenAI Agents SDK example | `pip install "inspectai[openai] @ git+https://github.com/tahseenadit/inspectai.git"` | `pip install -e ".[openai]"` |
 | `gguf`, `onnx`, `torch` | Reading more model formats with `inspectai model` | `pip install "inspectai[gguf,onnx] @ git+https://github.com/tahseenadit/inspectai.git"` | `pip install -e ".[gguf,onnx]"` |
+| `hf` | `inspectai model gpt2`: download a model by its Hugging Face id | `pip install "inspectai[hf] @ git+https://github.com/tahseenadit/inspectai.git"` | `pip install -e ".[hf]"` |
 
 Several extras can be combined: `pip install -e ".[gpu,claude,gguf]"`.
 
@@ -288,9 +289,22 @@ Line watching works on any of these scripts too. For example, `inspectai watch 5
 One command prints a structured report for a local model file. Everything in it comes from the model itself: its own storage format, its own decoder, its own layers.
 
 ```bash
-inspectai model ./gpt2/model.safetensors        # or a .gguf, .onnx, .pt/.pth/.bin, .npy/.npz file, or a model folder
-inspectai model ./llama-q4_k_m.gguf --json       # every number as JSON
-inspectai model ./model --codec my_codec.py      # optional: also time your own codec on the model's weights
+inspectai model PATH
+```
+
+`PATH` is **your model**, and you replace it with a real path:
+
+| PATH can be | Example |
+| --- | --- |
+| A single model file: `.safetensors`, `.gguf`, `.onnx`, `.pt`/`.pth`/`.bin`, `.npy`/`.npz` | `inspectai model ~/models/llama-3-8b-q4_k_m.gguf` |
+| A folder that holds the model (for example a downloaded Hugging Face model with `config.json` and shards) | `inspectai model ~/models/gpt2` |
+| A Hugging Face model id; its safetensors weights and `config.json` are downloaded first (needs `pip install huggingface_hub`, or the `hf` extra) | `inspectai model gpt2` |
+
+More examples:
+
+```bash
+inspectai model ~/models/gpt2 --json > report.json                          # every number as JSON
+inspectai model ~/models/gpt2 --codec examples/models/my_codec.py           # optional, see "Time your own codec"
 ```
 
 ![inspectai model report](docs/model-report.svg)
@@ -318,7 +332,7 @@ This measures how fast stored weights become FP32 values, not how fast the model
 
 ### Time your own codec (optional)
 
-If you are building your own weight encoder, write a Python file with `encode` and `decode` and pass it with `--codec` (repeatable). It gets the model's first N weights of its main storage type: int8 codes if the model stores int8 codes (Q8_0, I8), otherwise the decoded FP32 values.
+This is optional: leave `--codec` out and the report covers the model on its own. If you are building your own weight encoder, write a Python file with `encode` and `decode` and pass **its path** with `--codec` (repeatable). To try it, use the example that ships in the repo: `--codec examples/models/my_codec.py` (run from the inspectai folder). It gets the model's first N weights of its main storage type: int8 codes if the model stores int8 codes (Q8_0, I8), otherwise the decoded FP32 values.
 
 ```python
 # my_codec.py

@@ -640,6 +640,12 @@ def _add_show_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--width", type=int, default=70, help="characters of argument / result text per call")
 
 
+def progress_hint(path: str) -> bool:
+    from .model.formats import _HF_ID
+
+    return not os.path.exists(os.path.expanduser(path)) and bool(_HF_ID.match(path))
+
+
 def cmd_model(args: argparse.Namespace) -> int:
     try:
         from .model import ModelFormatError, inspect, open_model
@@ -649,12 +655,20 @@ def cmd_model(args: argparse.Namespace) -> int:
         return 2
     from rich.console import Console
 
-    err = Console(stderr=True)
+    err = Console(stderr=True, highlight=False)
     try:
+        if progress_hint(args.path):
+            err.print(f"[dim]{args.path} is not a local path; downloading it from Hugging Face ...")
         model = open_model(args.path)
     except ModelFormatError as exc:
         err.print(f"[red]{exc}")
         return 2
+    for f in args.codec or []:
+        if not os.path.isfile(f):
+            err.print(f"[red]{f}: no such codec file.[/red] --codec takes the path to a Python file you wrote "
+                      "with encode(x) and decode(data, n); see examples/models/my_codec.py. Leave --codec out "
+                      "to inspect the model on its own.")
+            return 2
     quiet = args.json or not sys.stderr.isatty()
     status = None if quiet else err.status("reading the model")
 
@@ -735,7 +749,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("doctor", help="check what works on this machine").set_defaults(func=cmd_doctor)
 
     md = sub.add_parser("model", help="inspect a model file: storage, architecture, weights and decode speed")
-    md.add_argument("path", help="a .safetensors, .gguf, .onnx, .pt/.pth/.bin, .npy/.npz file or a model folder")
+    md.add_argument("path", help="your model: a .safetensors, .gguf, .onnx, .pt/.pth/.bin, .npy/.npz file, "
+                    "a model folder, or a Hugging Face model id such as gpt2 (downloaded with huggingface_hub)")
     md.add_argument("--json", action="store_true", help="print the whole report as JSON instead")
     md.add_argument("--save", metavar="FILE", help="also write the whole report as JSON to FILE")
     md.add_argument("--sample", type=int, default=20_000_000, metavar="N",
@@ -745,7 +760,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="weights to decode in the speed test (default 1,000,000)")
     md.add_argument("--repeat", type=int, default=7, help="decode runs per codec; the median is shown (default 7)")
     md.add_argument("--codec", action="append", metavar="FILE.py",
-                    help="add your own codec (a Python file with encode(q) and decode(data, n)); repeatable")
+                    help="optional: also time your own codec, a Python file you write with encode(x) and "
+                    "decode(data, n) (example: examples/models/my_codec.py); repeatable")
     md.add_argument("--no-bench", action="store_true", help="skip the decode speed test")
     md.add_argument("--top", type=int, default=15, help="largest tensors to list (default 15)")
     md.add_argument("--max-layers", type=int, default=40, help="layers to show before folding the table")

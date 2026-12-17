@@ -550,10 +550,53 @@ def _read_json(path: str) -> Dict[str, Any]:
         return {}
 
 
+_HF_ID = re.compile(r"^[A-Za-z0-9][\w.-]*(/[\w.-]+)?$")
+_SUPPORTED = ("a .safetensors, .gguf, .onnx, .pt/.pth/.bin or .npy/.npz file, a folder that holds one "
+              "(for example a Hugging Face model folder), or a Hugging Face model id such as gpt2")
+
+
+def _missing_message(given: str, path: str) -> str:
+    return (f"{given}: no such file or folder (looked for {path}).\n"
+            f"PATH must point to a model you have: {_SUPPORTED}.\n"
+            "Example: inspectai model ~/models/gpt2/model.safetensors")
+
+
+HUB_PATTERNS = ["*.safetensors", "*.safetensors.index.json", "config.json"]
+
+
+def download_from_hub(repo_id: str) -> str:
+    """Download a model's safetensors weights and config.json from the Hugging Face Hub."""
+    try:
+        from huggingface_hub import snapshot_download
+    except ImportError:
+        raise ModelFormatError(
+            f"{repo_id}: no such file or folder here. If it is a Hugging Face model id, install "
+            "huggingface_hub to download it (pip install huggingface_hub), or download it yourself and pass the folder.\n"
+            f"PATH must point to a model you have: {_SUPPORTED}."
+        ) from None
+    try:
+        folder = snapshot_download(repo_id, allow_patterns=HUB_PATTERNS)
+    except Exception as exc:  # network, unknown repo, gated model ...
+        raise ModelFormatError(
+            f"{repo_id}: not a local file or folder, and downloading it from Hugging Face failed "
+            f"({type(exc).__name__}: {exc}).\nPATH must point to a model you have: {_SUPPORTED}."
+        ) from None
+    if not any(n.endswith(".safetensors") for n in os.listdir(folder)):
+        raise ModelFormatError(
+            f"{repo_id}: this Hugging Face repo has no .safetensors weights. Download the file you want "
+            "(for example a .gguf) and pass its path instead."
+        )
+    return folder
+
+
 def open_model(path: str) -> Model:
+    given = path
     path = os.path.abspath(os.path.expanduser(path))
     if not os.path.exists(path):
-        raise ModelFormatError(f"{path}: no such file or folder")
+        if _HF_ID.match(given):
+            path = download_from_hub(given)
+        else:
+            raise ModelFormatError(_missing_message(given, path))
     if os.path.isdir(path):
         model = _open_dir(path)
     else:

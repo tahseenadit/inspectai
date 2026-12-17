@@ -302,3 +302,33 @@ def test_cli(st_model, tmp_path):
     bad.write_text("hello")
     out = subprocess.run([sys.executable, "-m", "inspectai", "model", str(bad)], capture_output=True, text=True)
     assert out.returncode == 2 and "unknown model format" in out.stderr
+
+
+def test_missing_path_message(tmp_path):
+    out = subprocess.run([sys.executable, "-m", "inspectai", "model", str(tmp_path / "nope")],
+                         capture_output=True, text=True)
+    assert out.returncode == 2
+    assert "PATH must point to a model you have" in out.stderr and ".safetensors" in out.stderr
+
+
+def test_missing_codec_message(st_model):
+    path, _ = st_model
+    out = subprocess.run([sys.executable, "-m", "inspectai", "model", str(path), "--codec", "my_codec.py"],
+                         capture_output=True, text=True)
+    assert out.returncode == 2 and "examples/models/my_codec.py" in out.stderr
+
+
+def test_hub_id(tmp_path, monkeypatch, st_model):
+    hub = pytest.importorskip("huggingface_hub")
+    path, _ = st_model
+    calls = {}
+
+    def fake(repo_id, allow_patterns):
+        calls["id"], calls["patterns"] = repo_id, allow_patterns
+        return str(path.parent)
+
+    monkeypatch.setattr(hub, "snapshot_download", fake)
+    monkeypatch.chdir(tmp_path / "..")
+    m = open_model("some-org/tiny-gpt2")
+    assert calls["id"] == "some-org/tiny-gpt2" and "*.safetensors" in calls["patterns"]
+    assert m.format == "safetensors" and m.metadata["config"]["model_type"] == "gpt2"
