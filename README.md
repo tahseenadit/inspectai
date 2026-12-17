@@ -178,11 +178,23 @@ agent calls  trace 428ae103457f
 **The lineage comes back inside the response.** `lineage request` sends a small lineage record with the request (the `X-Inspectai-Lineage` header, or a `"_lineage"` field in the JSON body with `--carry body`). Every agent adds an entry for itself (name, input and output previews, timing, status, service), passes the record to the agents it calls, merges what they send back, and returns it with its response. The tree is built from the response alone, so it works across machines, containers and languages without shared files. The record is capped at 4 KB (`--budget`): previews are dropped first, then the oldest finished entries, and the tree says how many were dropped. The format is short enough to put in a prompt: see [docs/lineage-payload.md](docs/lineage-payload.md).
 
 * **Python services** started with `lineage serve` do this automatically (`--no-files` to keep nothing on disk).
-* **Services in other languages or hosted agents** follow five simple rules; `examples/foreign_agent.py` does it in about 20 lines of standard-library Python, without inspectai.
+* **Services in other languages or hosted agents** can take part by following five simple rules by hand (see [below](#agents-that-do-not-use-inspectai-the-five-rules)).
 * **LLM agents**: `--instruct FIELD` appends instructions to that field of the JSON body, telling the model to add itself to `_lineage`, pass it and the same instructions to every agent it calls, and return it. inspectai also finds the record inside a text answer. This depends on the model following instructions.
 * **Queues and custom RPC**: `inspectai.carry.attach(message)`, `carry.continue_from(message)` and `carry.merge_from(reply)`.
 
 If no record comes back, `lineage request` falls back to the run files written by services on the same machine.
+
+#### Agents that do not use inspectai: the five rules
+
+The lineage record is like a **guest book that travels with the request**. Each agent signs it, hands it to the agents it calls, collects their signatures when they answer, and gives the book back with its answer. When the response reaches you, the book holds the whole tree. Any agent can do this, in any language, without inspectai:
+
+1. **Pick up the book.** When a request arrives, read the record from the `X-Inspectai-Lineage` header or from the `"_lineage"` field of the JSON body.
+2. **Sign it.** Add one entry for yourself: a short random id, your caller's id (the record's `c` field), your name, when you started and a short preview of your input.
+3. **Pass it on.** Whenever you call another agent or tool, send it the whole record, with `c` set to your own entry id so it knows you are its caller.
+4. **Collect their signatures.** When that agent answers, copy into your record every entry from its returned record that you don't have yet.
+5. **Hand it back.** Before you answer, fill in how long you took and a short preview of your output, then return the record the same way it came: in the response header, or as `"_lineage"` in the JSON response.
+
+[`examples/foreign_agent.py`](examples/foreign_agent.py) is a working agent service that follows these rules with the Python standard library only, without inspectai: the lineage part is about 20 lines (three small helpers, `add_entry`, `finish` and `merge`, plus a few lines in the request handler). Run it with `python examples/foreign_agent.py 8020`, then `inspectai lineage request http://127.0.0.1:8020/review --carry body -d '{"text": "hello"}'`. The exact entry format and size rules are in [docs/lineage-payload.md](docs/lineage-payload.md). One detail for hand-written agents: inspectai may compress a header record (a value starting with `z:`); send it in the body with `--carry body`, as above, to always get plain JSON.
 
 How it works inside Python services: `lineage request` adds `X-Inspectai-Trace` and `X-Inspectai-Parent` headers. Inside the system, inspectai hooks **FastAPI/Starlette, Flask and Django** (WSGI and ASGI) when they are imported, without code changes, and records the agent calls made while handling a traced request. Outgoing calls made with **requests, httpx or aiohttp** pass the headers on, so agent services that call each other end up in one tree, as long as each of them runs under `lineage serve`. Forked workers (gunicorn, multiprocessing) are recorded too. Other frameworks can wrap their app with `inspectai.webtrace.asgi_middleware(app)` or `wsgi_middleware(app)`.
 
@@ -201,7 +213,17 @@ Lineage limits:
 * Automatic propagation needs Python with inspectai installed. Other agents must follow the payload rules themselves (by code, or by prompt for LLM agents).
 * Queues (Celery, RQ, Kafka) are not hooked automatically yet; use `carry.attach` / `carry.continue_from`. Work that finishes after the response was sent (background jobs) can't be in the returned record; it is still in the run files when they are on.
 * The 4 KB cap means very large workflows lose detail: previews first, then the oldest finished leaf entries.
-* On Python 3.10 and 3.11, pattern tracking uses `sys.setprofile`: async functions need the `@inspectai.agent` decorator, exceptions are recorded without their type, and every Python call pays a small cost while recording.
+* **Python 3.10 and 3.11 have three extra limits** (see below). Use Python 3.12 or newer to avoid them.
+
+#### Why Python 3.10 and 3.11 are more limited
+
+To record functions whose names match a pattern (the `-a` patterns and the default `*Agent.run` ones), inspectai has to watch calls as they happen. Python 3.12 and later have a modern, efficient way to do that, called `sys.monitoring`. Python 3.10 and 3.11 don't, so inspectai falls back to an older mechanism, `sys.setprofile`, which has three limits:
+
+1. **Async functions need the decorator.** The old mechanism can't reliably tell when an `async def` function really starts and finishes, because it pauses and resumes. So inspectai skips them, and the same goes for generator functions (those that `yield`). Put `@inspectai.agent` on those functions and they are recorded properly. Normal functions work with patterns alone.
+2. **Errors are recorded without their type.** If a call fails, the tree marks it as an error, but it can't say whether it was, for example, a `ValueError` or a `TimeoutError`.
+3. **Programs run a bit slower while recording.** The old mechanism makes Python report every function call, not just the matching ones, so everything slows down a little. When recording is off, there's no cost.
+
+On Python 3.12 or newer none of these apply: async functions are found by pattern, errors keep their type, and only the functions that can match are watched. `inspectai doctor` shows which mechanism your Python uses.
 
 ## Testing with real agents
 
