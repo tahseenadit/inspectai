@@ -285,14 +285,14 @@ def test_category_names():
 def test_cli(st_model, tmp_path):
     path, _ = st_model
     out = subprocess.run([sys.executable, "-m", "inspectai", "model", str(path), "--json",
-                          "--bench-weights", "20000", "--repeat", "2"], capture_output=True, text=True, timeout=120)
+                          "--bench-weights", "20000", "--repeat", "2"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
     assert out.returncode == 0, out.stderr
     d = json.loads(out.stdout)
     assert d["architecture"]["total_layers"] == 3
     save = tmp_path / "r.json"
     out = subprocess.run([sys.executable, "-m", "inspectai", "model", str(path), "--bench-weights", "40000",
                           "--repeat", "1", "--save", str(save)],
-                         capture_output=True, text=True, timeout=120, env={"COLUMNS": "120", **__import__("os").environ})
+                         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, env={"COLUMNS": "120", **__import__("os").environ})
     assert out.returncode == 0, out.stderr
     for heading in ("Model", "Machine", "Storage", "Architecture", "Weights", "Per layer", "Largest tensors",
                     "Decoding speed", "Total weights decoding time"):
@@ -300,13 +300,13 @@ def test_cli(st_model, tmp_path):
     assert json.loads(save.read_text())["storage"]["file_bytes"] > 0
     bad = tmp_path / "x.txt"
     bad.write_text("hello")
-    out = subprocess.run([sys.executable, "-m", "inspectai", "model", str(bad)], capture_output=True, text=True)
+    out = subprocess.run([sys.executable, "-m", "inspectai", "model", str(bad)], capture_output=True, text=True, encoding="utf-8", errors="replace")
     assert out.returncode == 2 and "unknown model format" in out.stderr
 
 
 def test_missing_path_message(tmp_path):
     out = subprocess.run([sys.executable, "-m", "inspectai", "model", str(tmp_path / "nope")],
-                         capture_output=True, text=True)
+                         capture_output=True, text=True, encoding="utf-8", errors="replace")
     assert out.returncode == 2
     assert "PATH must point to a model you have" in out.stderr and ".safetensors" in out.stderr
 
@@ -314,7 +314,7 @@ def test_missing_path_message(tmp_path):
 def test_missing_codec_message(st_model):
     path, _ = st_model
     out = subprocess.run([sys.executable, "-m", "inspectai", "model", str(path), "--codec", "my_codec.py"],
-                         capture_output=True, text=True)
+                         capture_output=True, text=True, encoding="utf-8", errors="replace")
     assert out.returncode == 2 and "examples/models/my_codec.py" in out.stderr
 
 
@@ -387,11 +387,11 @@ def test_no_warnings_flag(tmp_path):
     p = tmp_path / "f32.safetensors"
     _save_safetensors(p, _gpt2(), "F32")
     base = [sys.executable, "-m", "inspectai", "model", str(p), "--sample", "10000", "--no-bench", "--json"]
-    with_w = json.loads(subprocess.run(base, capture_output=True, text=True).stdout)
+    with_w = json.loads(subprocess.run(base, capture_output=True, text=True, encoding="utf-8", errors="replace").stdout)
     assert any(i["level"] == "warn" for i in with_w["insights"])
-    out = subprocess.run(base + ["--no-warnings"], capture_output=True, text=True)
+    out = subprocess.run(base + ["--no-warnings"], capture_output=True, text=True, encoding="utf-8", errors="replace")
     d = json.loads(out.stdout)
     assert all(i["level"] != "warn" for i in d["insights"]) and d["warnings_hidden"] >= 1
-    out = subprocess.run(base[:-1] + ["--no-warnings"], capture_output=True, text=True,
+    out = subprocess.run(base[:-1] + ["--no-warnings"], capture_output=True, text=True, encoding="utf-8", errors="replace",
                          env={**__import__("os").environ, "COLUMNS": "150"})
     assert "warning(s) hidden by --no-warnings" in out.stdout and "Run with --full" not in out.stdout

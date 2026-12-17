@@ -203,7 +203,7 @@ def test_startup_hook_records_lineage(lw_home, tmp_path):
         f"runpy.run_path({EXAMPLE!r}, run_name='__main__')\n"
     )
     env = dict(os.environ, INSPECTAI_HOME=str(lw_home))
-    proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=60)
+    proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
     assert proc.returncode == 0, proc.stderr
     runs = list_runs()
     assert len(runs) == 1

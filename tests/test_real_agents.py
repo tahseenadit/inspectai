@@ -71,7 +71,7 @@ def test_claude_api_agents_example(lw_home):
         proc = subprocess.run(
             [sys.executable, "-m", "inspectai", "lineage", "run", "-q", "-a", "*Messages.create=claude call",
              os.path.join(REAL, "claude_api_agents.py")],
-            env=env, capture_output=True, text=True, timeout=120,
+            env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
         )
     finally:
         server.shutdown()
@@ -227,7 +227,7 @@ def test_codex_example_with_fake_cli(lw_home, tmp_path, monkeypatch):
         pytest.skip("fake executable is a POSIX script")
     env = dict(os.environ, INSPECTAI_HOME=str(lw_home))
     proc = subprocess.run([sys.executable, "-m", "inspectai", "lineage", "run", "-q",
-                           os.path.join(REAL, "codex_agent.py")], env=env, capture_output=True, text=True,
+                           os.path.join(REAL, "codex_agent.py")], env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
                           timeout=60, cwd=str(tmp_path))
     assert proc.returncode == 0, proc.stderr
     assert "Repo contains docs and src." in proc.stdout

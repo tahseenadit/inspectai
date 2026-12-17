@@ -69,7 +69,7 @@ def test_pth_line_is_harmless_when_package_missing():
 
 def _run_python(code, env_home, cwd):
     env = dict(os.environ, INSPECTAI_HOME=str(env_home), INSPECTAI_NO_WINDOW="1")
-    return subprocess.run([sys.executable, "-c", code], env=env, cwd=cwd, capture_output=True, text=True, timeout=60)
+    return subprocess.run([sys.executable, "-c", code], env=env, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
 
 
 def test_startup_hook_end_to_end(lw_home, write_script, tmp_path):
@@ -120,7 +120,7 @@ def test_run_command_end_to_end(lw_home, write_script, tmp_path):
     env = dict(os.environ, INSPECTAI_HOME=str(lw_home), INSPECTAI_DISABLE="1")
     proc = subprocess.run(
         [sys.executable, "-m", "inspectai", "run", "--no-window", "-l", "3", "3", script],
-        env=env, capture_output=True, text=True, timeout=60,
+        env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
     )
     assert proc.returncode == 3, proc.stderr
     ends = [e for e in read_events(lw_home) if e["type"] == "end"]

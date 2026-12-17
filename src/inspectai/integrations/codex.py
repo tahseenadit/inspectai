@@ -51,7 +51,7 @@ def run_codex(prompt: str, *, cwd: Optional[str] = None, args: Sequence[str] = (
     errors: List[str] = []
     try:
         proc = subprocess.Popen([exe, "exec", "--json", *args, prompt], cwd=cwd, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True)
+                                stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
     except OSError as exc:
         rec.finish(root, error=f"could not start codex: {exc}")
         raise

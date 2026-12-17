@@ -149,13 +149,13 @@ def wait_for_port(port, proc, timeout=20):
 def serve(args, lw_home, cwd):
     env = dict(os.environ, INSPECTAI_HOME=str(lw_home))
     return subprocess.Popen([sys.executable, "-m", "inspectai", "lineage", "serve", *args], cwd=cwd, env=env,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
 
 
 def request(lw_home, *args):
     env = dict(os.environ, INSPECTAI_HOME=str(lw_home))
     return subprocess.run([sys.executable, "-m", "inspectai", "lineage", "request", "--wait", "0.5", *args],
-                          env=env, capture_output=True, text=True, timeout=60)
+                          env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
 
 
 def test_fastapi_service_end_to_end(lw_home):
