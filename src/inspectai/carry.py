@@ -84,9 +84,13 @@ class Payload:
     # ----- building -----
 
     def begin(self, agent: str, parent: Optional[str], data: Any = None, where: Optional[str] = None) -> str:
-        entry_id = new_id()
         now = int(time.time() * 1000)
         with self._lock:
+            # Ids are short to keep the record small, so make sure a new one
+            # never replaces an entry this record already holds.
+            entry_id = new_id()
+            while entry_id in self.entries:
+                entry_id = new_id()
             self.entries[entry_id] = [entry_id, parent, agent, now - self.t0, None, "ok", preview(data), None, where]
         return entry_id
 

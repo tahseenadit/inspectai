@@ -71,3 +71,14 @@ def test_continue_from_queue_message():
         rec.stop()
     worker = [e for e in carried.entries.values() if e[2] == "worker"][0]
     assert worker[1] == root and worker[7] == "ok"
+
+
+def test_new_entries_never_reuse_an_id(monkeypatch):
+    import inspectai.carry as carry
+
+    ids = iter(["aaaaaa", "aaaaaa", "bbbbbb"])
+    monkeypatch.setattr(carry, "new_id", lambda: next(ids))
+    p = Payload("t")
+    first = p.begin("a", None)
+    second = p.begin("b", first)
+    assert first != second and len(p.entries) == 2
