@@ -4,7 +4,7 @@ This package is imported at interpreter start-up by the ``inspectai`` .pth hook,
 so this module must stay tiny and must not import anything heavy.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 
 def agent(name=None):
