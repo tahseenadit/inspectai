@@ -4,7 +4,7 @@ Subagents and tools run inside Claude Code, so inspectai records them through
 the SDK's hooks.
 
     pip install claude-agent-sdk inspectai
-    ant auth login            # or set ANTHROPIC_API_KEY
+    export ANTHROPIC_API_KEY=sk-ant-...   # key from console.anthropic.com (or `ant auth login`, see README)
     inspectai lineage run claude_agent_sdk_agents.py
 """
 

@@ -217,13 +217,24 @@ What inspectai can see depends on where the agents run:
 | OpenAI Codex CLI | Its own program | Through its `codex exec --json` events: `run_codex()` |
 | Agents behind HTTP services (any language) | Other processes or machines | The lineage record that travels with the request (see [above](#trace-a-mock-request-through-a-running-system)) |
 
+### Claude API key
+
+Both Claude examples call the real Claude API, which needs a key:
+
+1. Create one at [console.anthropic.com](https://console.anthropic.com/) under **API keys** (the Console is separate from a claude.ai chat subscription; API use is billed there).
+2. Put it in your shell before running an example: `export ANTHROPIC_API_KEY=sk-ant-...` (Windows PowerShell: `$env:ANTHROPIC_API_KEY="sk-ant-..."`). To keep it across terminals, add that line to `~/.zshrc` or `~/.bashrc`.
+
+`pip install -e ".[claude]"` installs the Python packages only; it does not set up a key.
+
+**Optional, without a key: the `ant` command-line tool.** `ant` is Anthropic's separate CLI, not a Python package, so pip does not install it (that is why `zsh: command not found: ant` happens). Install it with Homebrew on macOS, `brew install anthropics/tap/ant`, or from [its releases](https://github.com/anthropics/anthropic-cli/releases) on Linux, then run `ant auth login` to sign in with your Console account in the browser. The Anthropic Python SDK (version 2.x, which `.[claude]` installs) and the Claude Agent SDK pick up that sign-in automatically. If `ANTHROPIC_API_KEY` is also set, the key wins.
+
 ### Claude API (Anthropic Python SDK)
 
 [`claude_api_agents.py`](examples/real_agents/claude_api_agents.py): an orchestrator calls a researcher twice and then a writer. Each agent makes a real call to Claude (`claude-opus-5-5`).
 
 ```bash
 pip install -e ".[claude]"    # from your inspectai clone, see Install
-ant auth login                      # or: export ANTHROPIC_API_KEY=...
+export ANTHROPIC_API_KEY=sk-ant-...   # your key, see "Claude API key" below
 cd examples/real_agents
 inspectai lineage run -a "*Messages.create=claude call" claude_api_agents.py
 ```
@@ -255,7 +266,8 @@ options = ClaudeAgentOptions(agents={...}, hooks=lineage_hooks(name="orchestrato
 
 ```bash
 pip install -e ".[claude]"    # from your inspectai clone, see Install
-ant auth login                      # or: export ANTHROPIC_API_KEY=...
+export ANTHROPIC_API_KEY=sk-ant-...   # your key, see "Claude API key" below
+cd examples/real_agents
 inspectai lineage run claude_agent_sdk_agents.py
 ```
 
