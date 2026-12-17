@@ -9,7 +9,7 @@ python train.py                  # run your script exactly as you normally would
 
 As soon as execution reaches line 120, a new terminal window shows the process's CPU, memory (RSS) and GPU usage, updating every 0.1 s, until execution leaves line 135. When it leaves, you get a summary: time spent in the lines, average and peak CPU, peak memory and how much memory the lines added, and peak GPU memory.
 
-![inspectai viewer window](docs/screenshot.png)
+![inspectai viewer window](https://raw.githubusercontent.com/tahseenadit/inspectai/main/docs/screenshot.png)
 
 ## Install
 
@@ -101,7 +101,7 @@ inspectai lineage show --json                 # nested JSON for other tools
 inspectai lineage list                        # earlier runs
 ```
 
-![inspectai lineage tree](docs/lineage.png)
+![inspectai lineage tree](https://raw.githubusercontent.com/tahseenadit/inspectai/main/docs/lineage.png)
 
 Which functions count as agents:
 
@@ -381,7 +381,7 @@ inspectai model gpt2 --json > report.json      # every number as JSON
 inspectai model gpt2 --full                    # read and decode every weight, not a sample
 ```
 
-![inspectai model report](docs/model-report.svg)
+![inspectai model report](https://raw.githubusercontent.com/tahseenadit/inspectai/main/docs/model-report.svg)
 
 | Panel | What it shows |
 | --- | --- |

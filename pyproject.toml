@@ -5,12 +5,12 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "inspectai"
 version = "0.1.0"
-description = "Watch CPU, memory and GPU usage while specific lines of a Python file run, live in a separate terminal window."
+description = "Watch CPU, memory and GPU usage of chosen lines of Python, trace which AI agent called which, and inspect model files, from the command line."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [{ name = "inspectai contributors" }]
-keywords = ["profiling", "monitoring", "cpu", "memory", "gpu", "nvidia", "line", "cli"]
+keywords = ["profiling", "monitoring", "cpu", "memory", "gpu", "line", "cli", "agents", "llm", "lineage", "model-inspection", "safetensors", "gguf"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",
@@ -22,6 +22,11 @@ classifiers = [
     "Topic :: System :: Monitoring",
 ]
 dependencies = ["psutil>=5.9", "rich>=13", "numpy>=1.22"]
+
+[project.urls]
+Homepage = "https://github.com/tahseenadit/inspectai"
+Source = "https://github.com/tahseenadit/inspectai"
+Issues = "https://github.com/tahseenadit/inspectai/issues"
 
 [project.optional-dependencies]
 gpu = ["nvidia-ml-py>=12"]
