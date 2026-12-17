@@ -27,6 +27,9 @@ class FakeReader:
         return {"cpu": 50.0, "rss": 1000 + self.calls, "cpu_count": 1, "threads": 1, "sys_mem": 1.0}
 
 
+# Gaps outside the watched lines in these tests are long (0.5 s) because the
+# sampler thread must get a turn to notice the leave, and on busy Windows CI
+# runners it can be starved for well over 100 ms.
 def run_watched(path, start, end, backend, interval=0.02, func=None):
     watch = Watch(file=normalize_file(path), start=start, end=end)
     monitor = Monitor([watch], interval=interval, writer=EventWriter(events_path()), reader_factory=FakeReader)
@@ -116,9 +119,9 @@ def test_separate_calls_are_separate_sessions(lw_home, write_script, backend):
 
     def drive(ns):
         ns["work"]()
-        time.sleep(0.15)
+        time.sleep(0.5)
         ns["work"]()
-        time.sleep(0.15)
+        time.sleep(0.5)
 
     run_watched(path, 3, 6, backend, interval=0.02, func=drive)
     starts, ends, _ = sessions(lw_home)
@@ -141,9 +144,9 @@ def test_hot_loop_silencing_still_sees_next_entry(lw_home, write_script, backend
 
     def drive(ns):
         ns["work"](100_000)
-        time.sleep(0.12)
+        time.sleep(0.5)
         ns["work"](10)
-        time.sleep(0.12)
+        time.sleep(0.5)
 
     run_watched(path, 2, 4, backend, interval=0.02, func=drive)
     _, ends, _ = sessions(lw_home)
@@ -183,7 +186,7 @@ def test_exception_unwinding_ends_session(lw_home, write_script, backend):
             work()
         except ValueError:
             pass
-        time.sleep(0.15)
+        time.sleep(0.5)
         """
     )
     run_watched(path, 5, 5, backend)
@@ -202,7 +205,7 @@ def test_generator_yield_leaves_range(lw_home, write_script, backend):
             for i in range(2):
                 yield i
         for _ in gen():
-            time.sleep(0.15)
+            time.sleep(0.5)
         """
     )
     run_watched(path, 3, 4, backend, interval=0.02)
