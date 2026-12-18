@@ -29,7 +29,19 @@ class FakeReader:
 
 # Gaps outside the watched lines in these tests are long (0.5 s) because the
 # sampler thread must get a turn to notice the leave, and on busy Windows CI
-# runners it can be starved for well over 100 ms.
+# runners it can be starved for well over 100 ms. Tests that need a session to
+# have ended before going on wait for its end event instead of a fixed time.
+def wait_for_ends(home, n, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            if sum(1 for e in read_events(home) if e["type"] == "end") >= n:
+                return
+        except ValueError:  # a line being written right now
+            pass
+        time.sleep(0.02)
+
+
 def run_watched(path, start, end, backend, interval=0.02, func=None):
     watch = Watch(file=normalize_file(path), start=start, end=end)
     monitor = Monitor([watch], interval=interval, writer=EventWriter(events_path()), reader_factory=FakeReader)
@@ -119,9 +131,9 @@ def test_separate_calls_are_separate_sessions(lw_home, write_script, backend):
 
     def drive(ns):
         ns["work"]()
-        time.sleep(0.5)
+        wait_for_ends(lw_home, 1)
         ns["work"]()
-        time.sleep(0.5)
+        wait_for_ends(lw_home, 2)
 
     run_watched(path, 3, 6, backend, interval=0.02, func=drive)
     starts, ends, _ = sessions(lw_home)
@@ -144,9 +156,9 @@ def test_hot_loop_silencing_still_sees_next_entry(lw_home, write_script, backend
 
     def drive(ns):
         ns["work"](100_000)
-        time.sleep(0.5)
+        wait_for_ends(lw_home, 1)
         ns["work"](10)
-        time.sleep(0.5)
+        wait_for_ends(lw_home, 2)
 
     run_watched(path, 2, 4, backend, interval=0.02, func=drive)
     _, ends, _ = sessions(lw_home)
